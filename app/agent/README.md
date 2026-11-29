@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-The node agent enrolls with a one-time token and uses Ed25519-signed polls to report status and receive Docker Engine installation jobs on opted-in hosts. [Node design](../../docs/nodes-design.md) · [API contract](../frontend/docs/nodes-api.md)
+The node agent enrolls with a one-time token and uses Ed25519-signed polls to report status and receive Docker Engine installation jobs on opted-in hosts.
 
 It is implemented with the Go standard library only, has no third-party dependencies, and builds into a single binary with `CGO_ENABLED=0`. The Go version matches `app/backend/.go-version`, and the module path is `github.com/wheakerd/veilpost/app/agent`.
 

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"github.com/wheakerd/veilpost/app/backend/internal/config"
 	"github.com/wheakerd/veilpost/app/backend/internal/httpserver"
 	"github.com/wheakerd/veilpost/app/backend/internal/nodes"
+	"github.com/wheakerd/veilpost/app/backend/internal/setup"
 )
 
 var version = "dev"
@@ -30,7 +32,9 @@ var commit = "unknown"
 func main() {
 	if len(os.Args) > 1 {
 		if command, exists := adminCommands[os.Args[1]]; exists {
-			if err := command(os.Args[2:]); err != nil {
+			if err := command(os.Args[2:]); errors.Is(err, errInterrupted) {
+				os.Exit(130)
+			} else if err != nil {
 				slog.Error(os.Args[1]+" failed", "error", err)
 				os.Exit(1)
 			}
@@ -76,7 +80,7 @@ func run(listenFile string) error {
 	defer stop()
 
 	go pruneExpired(ctx, authentication, logger)
-	authHandler := &auth.Handler{Service: authentication, Development: cfg.Development, PublicOrigin: cfg.PublicOrigin, Logger: logger}
+	authHandler := &auth.Handler{Service: authentication, Development: cfg.Development, PublicOrigin: cfg.PublicOrigin, AccessHost: cfg.AccessHost, Logger: logger}
 	nodeService := nodes.New(authentication)
 	catalog, err := apps.LoadCatalog()
 	if err != nil {
@@ -171,6 +175,7 @@ var adminCommands = map[string]func([]string) error{
 			return nil
 		})
 	},
+	"setup-token": setupToken,
 	"admin-reset-password": func(args []string) error {
 		username, password, err := adminInput("admin-reset-password", args, true)
 		if err != nil {
@@ -197,6 +202,36 @@ var adminCommands = map[string]func([]string) error{
 			return nil
 		})
 	},
+}
+
+// errInterrupted ends a command stopped with Ctrl+C or SIGTERM (exit 130).
+var errInterrupted = errors.New("interrupted")
+
+// setupToken issues a first-run setup token and prints its link; --wait
+// keeps renewing it until an administrator exists.
+func setupToken(args []string) error {
+	flags := flag.NewFlagSet("setup-token", flag.ContinueOnError)
+	wait := flags.Bool("wait", false, "wait until an administrator exists, printing a new link whenever one expires")
+	jsonOutput := flags.Bool("json", false, "print one JSON event per line")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments")
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return withService(func(service *auth.Service) error {
+		err := setup.Run(ctx, service, os.Stdout, setup.Options{Wait: *wait, JSON: *jsonOutput, Origin: cfg.PublicOrigin})
+		if ctx.Err() != nil {
+			return errInterrupted
+		}
+		return err
+	})
 }
 
 func adminInput(name string, args []string, needsPassword bool) (string, string, error) {

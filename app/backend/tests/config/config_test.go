@@ -80,3 +80,42 @@ func TestTrustedProxies(t *testing.T) {
 		}
 	}
 }
+
+func TestAccessAddress(t *testing.T) {
+	for _, test := range []struct {
+		values       map[string]string
+		host, origin string
+	}{
+		{map[string]string{"VPN_ACCESS_IP": "127.0.0.1", "VPN_ACCESS_PORT": "3000"}, "127.0.0.1:3000", "http://127.0.0.1:3000"},
+		{map[string]string{"VPN_ACCESS_IP": "::1", "VPN_ACCESS_PORT": "8443"}, "[::1]:8443", "http://[::1]:8443"},
+		{map[string]string{"VPN_ACCESS_IP": "192.0.2.10", "VPN_ACCESS_PORT": "8443"}, "192.0.2.10:8443", "https://192.0.2.10:8443"},
+		{map[string]string{"VPN_ACCESS_IP": "192.0.2.10", "VPN_ACCESS_PORT": "443"}, "192.0.2.10", "https://192.0.2.10"},
+		{map[string]string{"VPN_ACCESS_IP": "::ffff:192.0.2.10", "VPN_ACCESS_PORT": "9000"}, "192.0.2.10:9000", "https://192.0.2.10:9000"},
+		// The development stack stays on HTTP, also on a network address.
+		{map[string]string{"VPN_ENV": "development", "VPN_ACCESS_IP": "192.0.2.10", "VPN_ACCESS_PORT": "80"}, "192.0.2.10", "http://192.0.2.10"},
+	} {
+		cfg, err := fromValues(test.values)
+		if err != nil || cfg.AccessHost != test.host || cfg.PublicOrigin != test.origin {
+			t.Fatalf("%v: got %q %q %v", test.values, cfg.AccessHost, cfg.PublicOrigin, err)
+		}
+	}
+	if cfg, err := fromValues(nil); err != nil || cfg.AccessHost != "" || cfg.PublicOrigin != "" {
+		t.Fatalf("no access address by default: %+v %v", cfg, err)
+	}
+}
+
+func TestInvalidAccessAddressFails(t *testing.T) {
+	for _, values := range []map[string]string{
+		{"VPN_ACCESS_IP": "127.0.0.1"}, {"VPN_ACCESS_PORT": "3000"},
+		{"VPN_ACCESS_IP": "0.0.0.0", "VPN_ACCESS_PORT": "3000"}, {"VPN_ACCESS_IP": "::", "VPN_ACCESS_PORT": "3000"},
+		{"VPN_ACCESS_IP": "console.example", "VPN_ACCESS_PORT": "3000"}, {"VPN_ACCESS_IP": "fe80::1%eth0", "VPN_ACCESS_PORT": "3000"},
+		{"VPN_ACCESS_IP": "224.0.0.1", "VPN_ACCESS_PORT": "3000"},
+		{"VPN_ACCESS_IP": "127.0.0.1", "VPN_ACCESS_PORT": "0"}, {"VPN_ACCESS_IP": "127.0.0.1", "VPN_ACCESS_PORT": "65536"},
+		{"VPN_ACCESS_IP": "127.0.0.1", "VPN_ACCESS_PORT": "03000"},
+		{"VPN_ACCESS_IP": "127.0.0.1", "VPN_ACCESS_PORT": "3000", "VPN_PUBLIC_ORIGIN": "https://console.example"},
+	} {
+		if _, err := fromValues(values); err == nil {
+			t.Fatalf("%v: expected invalid configuration to fail", values)
+		}
+	}
+}

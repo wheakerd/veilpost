@@ -1,6 +1,6 @@
 import { apiRequest, invalidResponse, isDate, isRecord } from './auth'
 
-// Contract: docs/apps-api.md. Sensitive settings are write-only: the server
+// Sensitive settings are write-only: the server
 // reports only whether each one is set, and values typed into the form stay
 // in component memory until they are sent.
 

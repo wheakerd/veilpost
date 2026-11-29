@@ -1,6 +1,6 @@
 import { apiRequest, invalidResponse, isDate, isRecord } from './auth'
 
-// Contract: docs/nodes-api.md. Enrollment tokens are returned only by create
+// Enrollment tokens are returned only by create
 // and reissue and must stay in component memory: never in storage, URLs or logs.
 
 export type NodeStatus = 'pending' | 'active' | 'revoked'

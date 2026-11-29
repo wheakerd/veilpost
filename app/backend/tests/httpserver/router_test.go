@@ -219,3 +219,62 @@ func TestAppRoutesLogOnlyTemplates(t *testing.T) {
 		}
 	}
 }
+
+func TestAccessHostIsTheOnlyServedHost(t *testing.T) {
+	service, err := auth.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	authHandler := &auth.Handler{Service: service, PublicOrigin: "http://127.0.0.1:3000", AccessHost: "127.0.0.1:3000", Logger: logger}
+	router := httpserver.NewRouter(logger, nil, httpserver.Handlers{Auth: authHandler, Nodes: &nodes.Handler{Service: nodes.New(service), Auth: authHandler, Logger: logger}})
+	get := func(host, path string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest("GET", "http://"+host+path, nil)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		return response
+	}
+	if response := get("127.0.0.1:3000", "/api/auth/session"); response.Code != 200 {
+		t.Fatalf("access host rejected: %d", response.Code)
+	}
+	for _, path := range []string{"/api/auth/session", "/api/nodes", "/api/agent/poll", "/api/unknown"} {
+		if response := get("192.0.2.10:3000", path); response.Code != 421 || !strings.Contains(response.Body.String(), "MISDIRECTED_REQUEST") {
+			t.Fatalf("%s on another host: %d %s", path, response.Code, response.Body.String())
+		}
+	}
+	// Container and loopback health probes reach the backend directly.
+	for _, path := range []string{"/api/health", "/api/ready"} {
+		if response := get("127.0.0.1:8080", path); response.Code != 200 {
+			t.Fatalf("%s must stay reachable: %d", path, response.Code)
+		}
+	}
+}
+
+func TestProductionAcceptsPlainHTTPOnlyOnLoopback(t *testing.T) {
+	service, err := auth.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	router := httpserver.NewRouter(logger, nil, httpserver.Handlers{Auth: &auth.Handler{Service: service, Logger: logger}})
+	post := func(origin string) int {
+		host := strings.TrimPrefix(strings.TrimPrefix(origin, "http://"), "https://")
+		request := httptest.NewRequest("POST", "http://"+host+"/api/auth/logout", strings.NewReader("{}"))
+		request.Header.Set("Origin", origin)
+		request.Header.Set("X-Requested-With", "Veilpost")
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		return response.Code
+	}
+	for origin, want := range map[string]int{
+		"http://127.0.0.1:3000": 204, "http://[::1]:3000": 204, "https://192.0.2.10:8443": 204,
+		"http://192.0.2.10:3000": 403, "http://localhost:3000": 403,
+	} {
+		if got := post(origin); got != want {
+			t.Fatalf("%s: got %d, want %d", origin, got, want)
+		}
+	}
+}

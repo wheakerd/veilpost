@@ -14,6 +14,7 @@ export default {
     routes: {
         login: 'Вход',
         verify: 'Двухэтапная проверка',
+        setup: 'Настройка',
         overview: 'Обзор сети',
         nodes: 'VPN-узлы',
         appearance: 'Настройки',

@@ -6,9 +6,9 @@
 
 ## 开发与检查
 
-`make start` / `stop` / `restart` / `status` / `logs` 管理当前项目的 Docker Compose 服务。Compose 中后端信任私有网段内的前端代理转发的客户端地址（`VPN_TRUSTED_PROXIES`），仅用于开发。前端默认映射到本机 3000，后端宿主机端口动态分配；容器间使用服务名 `backend:8080`。`FRONTEND_PORT=0` 可为前端选择随机映射，`OPEN_BROWSER=false` 关闭宿主机浏览器自动打开。
+`make start` / `stop` / `restart` / `status` / `logs` 管理当前项目的 Docker Compose 服务。Compose 中后端信任私有网段内的前端代理转发的客户端地址（`VPN_TRUSTED_PROXIES`），仅用于开发。前端默认发布在控制台 IP（首次启动时询问，默认 `127.0.0.1`，保存在 `.runtime/dev-access.env` 中，可用 `VPN_ACCESS_IP` 修改）的 3000 端口，后端宿主机端口动态分配；容器间使用服务名 `backend:8080`。后端通过 `VPN_ACCESS_IP` 和 `VPN_ACCESS_PORT` 获得同一地址，只响应发往该地址的请求。`FRONTEND_PORT=0` 可为前端选择一个空闲端口，`OPEN_BROWSER=false` 关闭宿主机浏览器自动打开。
 
-首次使用运行 `make admin-create`：终端内交互式输入账号和密码，非交互环境自动生成随机密码、默认账号 `admin`。显式生成可用 `make admin-create GENERATE_PASSWORD=1 USERNAME=admin`。这条命令直接使用 Shell，不依赖 Python；所有凭据通过标准输入传给后端，不出现在命令行中。真实账号和会话保存在 `auth-data` 命名卷，重建 / 停止容器不删除数据。备份需包含 SQLite 文件和 `master.key`；不要使用 `docker compose down -v` 清除开发数据。
+尚无管理员时，`make start` 会打印一次性初始化链接（15 分钟内有效），在浏览器中打开并等待：当前链接过期时打印新链接，在初始化页面创建管理员后打印后续步骤。`make setup-token` 单独执行同样的等待，`SETUP_WAIT=false` 或 `CI` 会跳过等待。链接把令牌放在 URL 片段中，浏览器不会把片段发送给服务器；页面会立即把它从地址栏移除。也可以运行 `make admin-create`：终端内交互式输入账号和密码，非交互环境自动生成随机密码、默认账号 `admin`。显式生成可用 `make admin-create GENERATE_PASSWORD=1 USERNAME=admin`。这条命令直接使用 Shell，不依赖 Python；所有凭据通过标准输入传给后端，不出现在命令行中。真实账号和会话保存在 `auth-data` 命名卷，重建 / 停止容器不删除数据。备份需包含 SQLite 文件和 `master.key`；不要使用 `docker compose down -v` 清除开发数据。
 
 前端源码挂载到容器并支持 HMR；后端修改后运行 `make restart` 重新构建。`docker/soft-router/` 中的 VPN 部署参考配置不参与此编排。
 
@@ -17,12 +17,20 @@
 选择与宿主机架构（`amd64` 或 `arm64`）匹配的发布包，解压前用 `SHA256SUMS` 校验已下载的归档。
 
 1. 通过宿主机的服务管理器，以专用账号运行 `veilpost-api`。数据放在 `/var/lib/veilpost` 等持久化目录。[后端配置](../app/backend/README.zh-CN.md#配置)
-2. 通过 HTTPS 提供前端静态资源并配置 History fallback。把 `/api/` 代理到后端，按部署环境设置 `VPN_PUBLIC_ORIGIN` 和 `VPN_TRUSTED_PROXIES`，代理读取超时需大于长轮询的 25 秒。
+2. 通过 HTTPS 提供前端静态资源并配置 History fallback。把 `/api/` 代理到后端，按部署环境设置 `VPN_PUBLIC_ORIGIN`（或 `VPN_ACCESS_IP` 与 `VPN_ACCESS_PORT`）和 `VPN_TRUSTED_PROXIES`，代理读取超时需大于长轮询的 25 秒。
 3. 在各节点宿主机直接运行 `veilpost-agent`。启用 Docker Engine 安装时，登记该节点的签名 APT 软件源。[节点代理配置](../app/agent/README.zh-CN.md)
 
 ## 生产环境创建管理员
 
-Linux 后端发布包附带 `admin-create.sh`，与 `veilpost-api` 放在同一目录即可执行。使用后端服务的数据目录和运行用户：
+要在浏览器中创建首个管理员，使用后端服务的环境变量和运行用户执行初始化命令。它会打印一次性初始化链接并等待，每 15 分钟更换一次链接，直到管理员创建成功：
+
+```bash
+VPN_DATA_DIR=/var/lib/veilpost VPN_PUBLIC_ORIGIN=https://console.example ./veilpost-api setup-token --wait
+```
+
+未设置 `VPN_PUBLIC_ORIGIN`（或 `VPN_ACCESS_IP` 与 `VPN_ACCESS_PORT`）时，命令把链接打印为路径，需在控制台地址上打开。按 Ctrl+C 停止等待；最后一个链接在过期前仍然有效。
+
+如需改在终端中创建管理员，使用 `admin-create.sh`：Linux 后端发布包附带该脚本，与 `veilpost-api` 放在同一目录即可执行。使用后端服务的数据目录和运行用户：
 
 ```bash
 VPN_DATA_DIR=/var/lib/veilpost GENERATE_PASSWORD=1 USERNAME=admin sh ./admin-create.sh

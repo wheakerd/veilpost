@@ -18,7 +18,13 @@ type Config struct {
 	ShutdownTimeout time.Duration
 	DataDir         string
 	Development     bool
-	PublicOrigin    string
+	// PublicOrigin is the only Origin accepted for write requests. It comes
+	// from VPN_ACCESS_IP and VPN_ACCESS_PORT, or from the older
+	// VPN_PUBLIC_ORIGIN; empty accepts any same-origin request.
+	PublicOrigin string
+	// AccessHost is the only Host header served when the access address is
+	// set (host:port, IPv6 in brackets); empty serves any host.
+	AccessHost string
 	// TrustedProxies lists the reverse proxies whose X-Forwarded-For header
 	// identifies the client for rate limiting. Empty trusts no forwarded header.
 	TrustedProxies []string
@@ -54,6 +60,9 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("VPN_PUBLIC_ORIGIN must be an origin (HTTPS in production)")
 		}
 	}
+	if err := loadAccess(&cfg, value("VPN_ACCESS_IP", ""), value("VPN_ACCESS_PORT", "")); err != nil {
+		return Config{}, err
+	}
 	for _, entry := range strings.Split(value("VPN_TRUSTED_PROXIES", ""), ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
@@ -85,4 +94,36 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, fmt.Errorf("VPN_SHUTDOWN_TIMEOUT must be a positive duration, such as 10s")
 	}
 	return cfg, nil
+}
+
+// loadAccess derives the accepted Host and Origin from the access address:
+// the console is reached at ip:port, over HTTP on a loopback address or in
+// development and over HTTPS otherwise.
+func loadAccess(cfg *Config, ip, port string) error {
+	if ip == "" && port == "" {
+		return nil
+	}
+	if cfg.PublicOrigin != "" {
+		return fmt.Errorf("set either VPN_ACCESS_IP and VPN_ACCESS_PORT or VPN_PUBLIC_ORIGIN, not both")
+	}
+	address, err := netip.ParseAddr(ip)
+	if err != nil || address.Zone() != "" || address.IsUnspecified() || address.IsMulticast() {
+		return fmt.Errorf("VPN_ACCESS_IP must be a single IP address of this host")
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil || number < 1 || number > 65535 || strconv.Itoa(number) != port {
+		return fmt.Errorf("VPN_ACCESS_PORT must be a port between 1 and 65535")
+	}
+	address = address.Unmap()
+	scheme := "https"
+	if address.IsLoopback() || cfg.Development {
+		scheme = "http"
+	}
+	// Browsers omit the default port of the scheme from Host and Origin.
+	cfg.AccessHost = net.JoinHostPort(address.String(), port)
+	if (scheme == "https" && number == 443) || (scheme == "http" && number == 80) {
+		cfg.AccessHost = strings.TrimSuffix(cfg.AccessHost, ":"+port)
+	}
+	cfg.PublicOrigin = scheme + "://" + cfg.AccessHost
+	return nil
 }

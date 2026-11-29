@@ -7,7 +7,7 @@ Go 1.27.4 + Gin 1.12.0，使用纯 Go SQLite 驱动，支持无 CGO 构建。认
 
 ## 启动与创建账号
 
-本地开发时，在仓库根目录执行 `make start`，通过 Compose 启动前后端。在本地终端执行 `make admin-create`
+本地开发时，在仓库根目录执行 `make start`，通过 Compose 启动前后端；尚无管理员时，它会打印一次性初始化链接，用于在浏览器中创建管理员。也可以在本地终端执行 `make admin-create`
 ，输入账号和密码；非交互环境自动生成随机密码，账号名默认 `admin`。也可显式执行
 `make admin-create GENERATE_PASSWORD=1 USERNAME=admin`。账号为 3–64 位 ASCII 字母、数字、点、下划线或连字符，密码至少 12
 个字符、最多 256 个 UTF-8 字节。
@@ -28,6 +28,8 @@ sudo。密码通过标准输入交给后端，保存到 Git 忽略的 `.runtime/
 ```bash
 VPN_ENV=development VPN_DATA_DIR=../../.runtime/backend-data make run
 ```
+
+`veilpost-api setup-token` 在尚无账号时签发首次初始化令牌，并打印初始化链接（`<origin>/setup#token=…`），链接按 `VPN_ACCESS_IP` 与 `VPN_ACCESS_PORT` 或 `VPN_PUBLIC_ORIGIN` 生成。令牌为 256 位，只能使用一次，15 分钟内有效，只保存 SHA-256 哈希。`--wait` 会一直运行到管理员创建成功，当前链接过期时打印新链接；`--json` 每行输出一个 JSON 事件。初始化页面通过 `POST /api/auth/setup` 创建管理员，按客户端地址限流为每 5 分钟 30 次。无论通过初始化页面还是 `admin-create` 创建任何账号，所有初始化令牌都会失效。
 
 原生创建账号时，通过标准输入把密码交给 `bin/veilpost-api admin-create --username <账号> --password-stdin`
 ；不要把密码写进命令行、环境变量或仓库文件。该命令仅能由有权访问数据目录的本机用户执行，不存在公开注册接口。
@@ -97,24 +99,25 @@ VPN_ENV=development VPN_DATA_DIR=../../.runtime/backend-data make run
 
 程序读取进程环境变量，`.env.example` 不会自动加载。
 
-| 变量                   | 默认值           | 含义                                           |
-| ---------------------- | ---------------- | ---------------------------------------------- |
-| `VPN_ENV`              | `production`     | `development` 才允许本机 HTTP Cookie           |
-| `VPN_DATA_DIR`         | `data`           | SQLite 与密钥目录；Compose 使用 `/data` 命名卷 |
-| `VPN_HTTP_ADDR`        | `127.0.0.1:8080` | 监听地址，端口 0 由系统分配                    |
-| `VPN_PUBLIC_ORIGIN`    | 空               | 可设置精确外部 Origin；生产必须是 HTTPS        |
-| `VPN_TRUSTED_PROXIES`  | 空               | 逗号分隔的反向代理 IP 或 CIDR，用于识别客户端  |
-| `VPN_LOG_LEVEL`        | `info`           | slog 级别                                      |
-| `VPN_SHUTDOWN_TIMEOUT` | `10s`            | 优雅关闭期限                                   |
+| 变量                   | 默认值           | 含义                                                        |
+| ---------------------- | ---------------- | ----------------------------------------------------------- |
+| `VPN_ENV`              | `production`     | `development` 才允许本机 HTTP Cookie                        |
+| `VPN_DATA_DIR`         | `data`           | SQLite 与密钥目录；Compose 使用 `/data` 命名卷              |
+| `VPN_HTTP_ADDR`        | `127.0.0.1:8080` | 监听地址，端口 0 由系统分配                                 |
+| `VPN_PUBLIC_ORIGIN`    | 空               | 可设置精确外部 Origin；生产必须是 HTTPS                     |
+| `VPN_ACCESS_IP`        | 空               | 控制台 IP；与 `VPN_ACCESS_PORT` 一起决定 API 唯一响应的地址 |
+| `VPN_ACCESS_PORT`      | 空               | 控制台端口，设置 `VPN_ACCESS_IP` 时必填                     |
+| `VPN_TRUSTED_PROXIES`  | 空               | 逗号分隔的反向代理 IP 或 CIDR，用于识别客户端               |
+| `VPN_LOG_LEVEL`        | `info`           | slog 级别                                                   |
+| `VPN_SHUTDOWN_TIMEOUT` | `10s`            | 优雅关闭期限                                                |
+
+`VPN_ACCESS_IP` 与 `VPN_ACCESS_PORT` 取代 `VPN_PUBLIC_ORIGIN`，两者同时设置会报错。在回环地址上或 `VPN_ENV=development` 时，接受的 Origin 为 `http://IP:PORT`，否则为 `https://IP:PORT`（省略协议的默认端口）。`Host` 不是该地址的请求返回 `421 MISDIRECTED_REQUEST`，`/api/health` 和 `/api/ready` 除外。生产模式只接受来自回环地址 Origin 的明文 HTTP 写请求。
 
 原生开发启动器使用 `--listen-file /绝对路径/listen.json` 获取真实 IP、端口及 PID；Compose 使用服务名与固定内部端口，宿主机映射端口仍动态分配。
 
 ## 接口与验证
 
-认证契约见 [auth-api.md](../frontend/docs/auth-api.zh-CN.md)
-，节点与代理程序接口见 [nodes-api.md](../frontend/docs/nodes-api.zh-CN.md)
-，软件商店接口见 [apps-api.md](../frontend/docs/apps-api.zh-CN.md)，证书与 DNS
-服务商接口见 [certs-api.md](../frontend/docs/certs-api.zh-CN.md)。`GET /api/health` 是存活检查，`GET /api/ready`
+`GET /api/health` 是存活检查，`GET /api/ready`
 检查认证存储连接；健康检查不代表已创建管理员或已有 VPN 节点。`veilpost-api healthcheck` 按 `VPN_HTTP_ADDR` 的端口访问
 `/api/ready`，监听全部地址时使用 `127.0.0.1`。
 

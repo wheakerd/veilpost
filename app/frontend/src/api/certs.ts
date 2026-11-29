@@ -7,7 +7,7 @@ import {
     isRecord,
 } from './auth'
 
-// Contract: docs/certs-api.md. DNS provider secrets, EAB keys and the current
+// DNS provider secrets, EAB keys and the current
 // password are write-only: they are sent once and kept only in component
 // memory, never in storage, URLs or logs. Responses never contain them.
 

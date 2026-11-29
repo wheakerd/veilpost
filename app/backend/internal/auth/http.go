@@ -18,7 +18,10 @@ type Handler struct {
 	Service      *Service
 	Development  bool
 	PublicOrigin string
-	Logger       *slog.Logger
+	// AccessHost, when set, is the only Host header the API serves
+	// (RequireHost); see config.Config.
+	AccessHost string
+	Logger     *slog.Logger
 }
 
 func (h *Handler) Register(group *gin.RouterGroup) {
@@ -38,7 +41,7 @@ func (h *Handler) Register(group *gin.RouterGroup) {
 			c.JSON(200, status)
 		}
 	})
-	for _, path := range []string{"/login", "/verify", "/logout", "/password", "/sessions/revoke-others",
+	for _, path := range []string{"/setup", "/setup/check", "/login", "/verify", "/logout", "/password", "/sessions/revoke-others",
 		"/two-factor/setup", "/two-factor/enable", "/two-factor/disable", "/two-factor/recovery-codes"} {
 		group.POST(path, h.write)
 	}
@@ -81,6 +84,7 @@ func (h *Handler) write(c *gin.Context) {
 		Method      string `json:"method"`
 		Code        string `json:"code"`
 		SetupID     string `json:"setupId"`
+		Token       string `json:"token"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 8192))
 	decoder.DisallowUnknownFields()
@@ -92,13 +96,23 @@ func (h *Handler) write(c *gin.Context) {
 		c.AbortWithStatusJSON(400, gin.H{"code": "REQUEST_FAILED"})
 		return
 	}
-	if len(input.Password) > 1024 || len(input.NewPassword) > 1024 || len(input.Username) > 128 || len(input.Code) > 128 || len(input.SetupID) > 128 {
+	if len(input.Password) > 1024 || len(input.NewPassword) > 1024 || len(input.Username) > 128 || len(input.Code) > 128 || len(input.SetupID) > 128 || len(input.Token) > 128 {
 		c.AbortWithStatusJSON(400, gin.H{"code": "REQUEST_FAILED"})
 		return
 	}
 	token := h.token(c)
 	ctx := c.Request.Context()
 	switch strings.TrimPrefix(c.FullPath(), "/api/auth") {
+	case "/setup/check":
+		expires, err := h.Service.CheckSetupToken(ctx, input.Token, c.ClientIP())
+		if !h.failed(c, err) {
+			c.JSON(200, gin.H{"expiresAt": expires.Format(time.RFC3339Nano)})
+		}
+	case "/setup":
+		result, err := h.Service.CompleteSetup(ctx, input.Token, input.Username, input.Password, token, c.ClientIP())
+		if !h.failed(c, err) {
+			h.accept(c, result)
+		}
 	case "/login":
 		result, err := h.Service.Login(ctx, input.Username, input.Password, token, c.ClientIP())
 		if !h.failed(c, err) {

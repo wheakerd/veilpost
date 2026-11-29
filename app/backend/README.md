@@ -6,7 +6,7 @@ Go 1.27.4 + Gin 1.12.0, using a pure Go SQLite driver so it builds without CGO. 
 
 ## Starting and creating an account
 
-For local development, run `make start` in the repository root to start the frontend and backend through Compose. Run `make admin-create` in a local terminal and enter a username and password; in a non-interactive environment a random password is generated automatically and the username defaults to `admin`. You can also run `make admin-create GENERATE_PASSWORD=1 USERNAME=admin` explicitly. Usernames are 3–64 ASCII letters, digits, dots, underscores, or hyphens; passwords are at least 12 characters and at most 256 UTF-8 bytes.
+For local development, run `make start` in the repository root to start the frontend and backend through Compose; while no administrator exists, it prints a single-use setup link for creating one in the browser. Alternatively, run `make admin-create` in a local terminal and enter a username and password; in a non-interactive environment a random password is generated automatically and the username defaults to `admin`. You can also run `make admin-create GENERATE_PASSWORD=1 USERNAME=admin` explicitly. Usernames are 3–64 ASCII letters, digits, dots, underscores, or hyphens; passwords are at least 12 characters and at most 256 UTF-8 bytes.
 
 Administrator initialization uses `scripts/admin-create.sh` and does not depend on Python. The generated password comes from the system `openssl rand -hex 32` (64 hexadecimal characters, 256 bits of random entropy). If OpenSSL/coreutils are missing, the script detects the Linux distribution, installs them through apt-get, dnf/yum, apk, pacman, or zypper, and continues; this requires root or a usable sudo. The password is passed to the backend on standard input and saved to a text file under the Git-ignored `.runtime/admin-credentials/`, with directory permissions `700` and file permissions `600`; the terminal only prints the file location. Save the password to a password manager and then delete the plaintext file. Each generation uses a separate file and never overwrites existing credentials; if creation fails or the result is unclear, the file is kept, and the script does not retry automatically or reset an existing account.
 
@@ -19,6 +19,8 @@ To run the backend in the foreground:
 ```bash
 VPN_ENV=development VPN_DATA_DIR=../../.runtime/backend-data make run
 ```
+
+`veilpost-api setup-token` issues a first-run setup token while no account exists and prints the setup link (`<origin>/setup#token=…`), built from `VPN_ACCESS_IP` and `VPN_ACCESS_PORT` or `VPN_PUBLIC_ORIGIN`. A token is 256-bit, single-use, valid for 15 minutes, and stored only as a SHA-256 hash. `--wait` keeps running until an administrator exists and prints a new link whenever the current one expires; `--json` prints one JSON event per line. The setup page creates the administrator through `POST /api/auth/setup`, rate limited to 30 requests per 5 minutes per client address. Creating any account, through setup or `admin-create`, invalidates every setup token.
 
 To create an account natively, pass the password on standard input to `bin/veilpost-api admin-create --username <username> --password-stdin`; do not put the password on the command line, in environment variables, or in repository files. Only a local user with access to the data directory can run this command; there is no public registration endpoint.
 
@@ -68,15 +70,19 @@ The program reads process environment variables; `.env.example` is not loaded au
 | `VPN_DATA_DIR`         | `data`           | Directory for SQLite and the key; Compose uses the `/data` named volume |
 | `VPN_HTTP_ADDR`        | `127.0.0.1:8080` | Listen address; port 0 is assigned by the system                        |
 | `VPN_PUBLIC_ORIGIN`    | empty            | Optional exact external Origin; must be HTTPS in production             |
+| `VPN_ACCESS_IP`        | empty            | Console IP; with `VPN_ACCESS_PORT`, the only address the API answers    |
+| `VPN_ACCESS_PORT`      | empty            | Console port, required with `VPN_ACCESS_IP`                             |
 | `VPN_TRUSTED_PROXIES`  | empty            | Comma-separated reverse proxy IPs or CIDRs, used to identify clients    |
 | `VPN_LOG_LEVEL`        | `info`           | slog level                                                              |
 | `VPN_SHUTDOWN_TIMEOUT` | `10s`            | Graceful shutdown deadline                                              |
+
+`VPN_ACCESS_IP` and `VPN_ACCESS_PORT` replace `VPN_PUBLIC_ORIGIN`; setting both is an error. The accepted Origin is `http://IP:PORT` on a loopback address or with `VPN_ENV=development`, and `https://IP:PORT` otherwise (the default port of the scheme is omitted). Requests whose `Host` is not that address get `421 MISDIRECTED_REQUEST`, except `/api/health` and `/api/ready`. Production accepts plain HTTP write requests only from a loopback Origin.
 
 The native development launcher uses `--listen-file /absolute/path/listen.json` to get the actual IP, port, and PID; Compose uses the service name and a fixed internal port, while the host port mapping is still assigned dynamically.
 
 ## API and verification
 
-The authentication contract is in [auth-api.md](../frontend/docs/auth-api.md), the node and agent API in [nodes-api.md](../frontend/docs/nodes-api.md), the software store API in [apps-api.md](../frontend/docs/apps-api.md), and the certificate and DNS provider API in [certs-api.md](../frontend/docs/certs-api.md). `GET /api/health` is the liveness check, and `GET /api/ready` checks the authentication store connection; a passing health check does not mean an administrator has been created or that any VPN node exists. `veilpost-api healthcheck` requests `/api/ready` on the port from `VPN_HTTP_ADDR`, using `127.0.0.1` when listening on all addresses.
+`GET /api/health` is the liveness check, and `GET /api/ready` checks the authentication store connection; a passing health check does not mean an administrator has been created or that any VPN node exists. `veilpost-api healthcheck` requests `/api/ready` on the port from `VPN_HTTP_ADDR`, using `127.0.0.1` when listening on all addresses.
 
 ```bash
 make check  # formatting, go vet, real SQLite/HTTP/TOTP tests with race detection, build

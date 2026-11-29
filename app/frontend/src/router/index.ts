@@ -32,6 +32,13 @@ export const router = createRouter({
             meta: { title: 'login', authPage: true },
         },
         {
+            path: '/setup',
+            name: 'setup',
+            component: () => import('@/views/SetupView.vue'),
+            // The page holds the setup token and passwords in memory.
+            meta: { title: 'setup', authPage: true, noCache: true },
+        },
+        {
             path: '/login/verify',
             name: 'verify',
             component: () => import('@/views/VerifyView.vue'),
@@ -125,6 +132,10 @@ router.beforeEach(async (to, from) => {
             return { path: '/login/verify', query: { redirect } }
         return
     }
+    // The setup page is open only while no account exists; a service error
+    // keeps it, so the page can report the error and keep its token.
+    if (to.name === 'setup')
+        return auth.setupRequired || auth.serviceError ? undefined : '/login'
     if (to.name !== 'login') return { path: '/login', query: { redirect } }
     return
 })

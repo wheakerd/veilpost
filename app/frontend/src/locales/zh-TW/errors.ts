@@ -10,6 +10,12 @@ export default {
     INVALID_RECOVERY_CODE: '復原碼無效或已使用，請改用其他復原碼。',
     CHALLENGE_EXPIRED: '本次驗證已逾時，請重新登入。',
     SETUP_EXPIRED: '本次綁定已逾時，請重新開始設定。',
+    SETUP_TOKEN_INVALID:
+        '初始化權杖無效、已使用或已逾時，請使用終端機中最新印出的連結或權杖。',
+    SETUP_COMPLETE: '控制台已有管理員，初始化已完成，請直接登入。',
+    INVALID_USERNAME:
+        '帳號須為 3–64 個 ASCII 字母、數字、句點、底線或連字號，並以字母或數字開頭。',
+    MISDIRECTED_REQUEST: '請透過控制台設定的位址存取。',
     SESSION_EXPIRED: '登入狀態已失效，請重新登入。',
     TOO_MANY_ATTEMPTS: '嘗試次數過多，請稍後再試。',
     SERVICE_UNAVAILABLE: '驗證服務暫時無法使用，請稍後再試。',

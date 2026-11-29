@@ -31,12 +31,11 @@ For local Compose development, you'll need Git, Docker with the Compose plugin, 
 git clone https://github.com/wheakerd/veilpost.git
 cd veilpost
 make start
-make admin-create
 ```
 
-`make start` builds the frontend and backend and waits for both services to be ready. Enter a username and password at the `make admin-create` prompts, then sign in at the default address, <http://127.0.0.1:3000>.
+`make start` builds the frontend and backend and waits for both services to be ready. On the first start it asks for the console IP address; press Enter to use `127.0.0.1`. While no administrator exists, it prints a single-use setup link and opens it in the browser. Create the administrator on that page; you are signed in at the default address, <http://127.0.0.1:3000>. A link expires after 15 minutes, and `make start` prints a new one until the administrator exists, then prints the next steps.
 
-To generate a random password, run `make admin-create GENERATE_PASSWORD=1 USERNAME=admin`. The command displays the credentials file path under `.runtime/admin-credentials/` by default. Save the password in your password manager and delete the file.
+To create the administrator in the terminal instead, run `make admin-create`. For a random password, run `make admin-create GENERATE_PASSWORD=1 USERNAME=admin`; the command displays the credentials file path under `.runtime/admin-credentials/` by default. Save the password in your password manager and delete the file.
 
 ## Console workflows
 
@@ -62,14 +61,15 @@ In **Account security**, enable TOTP two-step verification and save your recover
 
 ## Run and maintain the development stack
 
-| Task                                      | Command        |
-| ----------------------------------------- | -------------- |
-| Show service status and the current URL   | `make status`  |
-| View frontend and backend logs            | `make logs`    |
-| Rebuild and restart after backend changes | `make restart` |
-| Stop the stack                            | `make stop`    |
+| Task                                      | Command            |
+| ----------------------------------------- | ------------------ |
+| Show service status and the current URL   | `make status`      |
+| View frontend and backend logs            | `make logs`        |
+| Rebuild and restart after backend changes | `make restart`     |
+| Stop the stack                            | `make stop`        |
+| Print a new setup link                    | `make setup-token` |
 
-Frontend changes appear through hot module replacement. Run `FRONTEND_PORT=0 make start` to let Docker choose a host port. To open the browser manually, start with `OPEN_BROWSER=false make start`.
+Frontend changes appear through hot module replacement. Run `FRONTEND_PORT=0 make start` to pick a free host port. To open the browser manually, start with `OPEN_BROWSER=false make start`; `SETUP_WAIT=false make start` returns without waiting for setup. The console IP chosen on the first start is saved in `.runtime/dev-access.env`; `VPN_ACCESS_IP=<address> make start` changes it. The console answers only at that address and port. The development stack serves plain HTTP, so use an address other than loopback only on a trusted network.
 
 Compose stores backend data in the `auth-data` volume. Stop the stack before backing up the entire volume, including `auth.sqlite` and `master.key`.
 
@@ -98,10 +98,8 @@ Run `make build` to generate the frontend assets and the `veilpost-api` and `vei
 
 ## Documentation
 
-| Topic                                   | Guides                                                                                                                                                                                                          |
-| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Console, API server, and node agent     | [Frontend](app/frontend/README.md) · [Backend configuration and data](app/backend/README.md) · [Agent usage](app/agent/README.md)                                                                               |
-| Toolchains, deployment packages, and CI | [Development and releases](docs/releasing.md)                                                                                                                                                                   |
-| Feature design                          | [Node enrollment and control channel](docs/nodes-design.md) · [Store, certificates, and localization](docs/platform-design.md)                                                                                  |
-| HTTP API contracts                      | [Authentication](app/frontend/docs/auth-api.md) · [Nodes and agent](app/frontend/docs/nodes-api.md) · [Store](app/frontend/docs/apps-api.md) · [Certificates and DNS providers](app/frontend/docs/certs-api.md) |
-| VPN deployment references               | [Soft-router configurations](docker/soft-router/README.md) · [AmneziaWG node image](docker/node/amneziawg/README.md)                                                                                            |
+| Topic                                   | Guides                                                                                                                            |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Console, API server, and node agent     | [Frontend](app/frontend/README.md) · [Backend configuration and data](app/backend/README.md) · [Agent usage](app/agent/README.md) |
+| Toolchains, deployment packages, and CI | [Development and releases](docs/releasing.md)                                                                                     |
+| VPN deployment references               | [Soft-router configurations](docker/soft-router/README.md) · [AmneziaWG node image](docker/node/amneziawg/README.md)              |

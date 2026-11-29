@@ -31,12 +31,11 @@
 git clone https://github.com/wheakerd/veilpost.git
 cd veilpost
 make start
-make admin-create
 ```
 
-`make start` 构建前后端并等待服务就绪。按 `make admin-create` 的提示输入用户名和密码，再打开默认地址 <http://127.0.0.1:3000> 登录。
+`make start` 构建前后端并等待服务就绪。首次启动时会询问控制台 IP 地址，直接回车即使用 `127.0.0.1`。尚无管理员时，它会打印一次性初始化链接并在浏览器中打开。在该页面创建管理员后即登录到默认地址 <http://127.0.0.1:3000>。链接 15 分钟后过期，`make start` 会持续打印新链接，直到管理员创建成功，然后打印后续步骤。
 
-需要生成随机密码时，运行 `make admin-create GENERATE_PASSWORD=1 USERNAME=admin`。命令会显示凭据文件的位置，默认保存在 `.runtime/admin-credentials/` 下。将密码存入密码管理器后删除该文件。
+如需改在终端中创建管理员，运行 `make admin-create`。需要随机密码时，运行 `make admin-create GENERATE_PASSWORD=1 USERNAME=admin`；命令会显示凭据文件的位置，默认保存在 `.runtime/admin-credentials/` 下。将密码存入密码管理器后删除该文件。
 
 ## 使用控制台
 
@@ -62,14 +61,15 @@ make admin-create
 
 ## 运行与维护开发环境
 
-| 操作                       | 命令           |
-| -------------------------- | -------------- |
-| 查看服务状态和实际访问地址 | `make status`  |
-| 查看前后端日志             | `make logs`    |
-| 修改后端后重新构建并启动   | `make restart` |
-| 停止开发环境               | `make stop`    |
+| 操作                       | 命令               |
+| -------------------------- | ------------------ |
+| 查看服务状态和实际访问地址 | `make status`      |
+| 查看前后端日志             | `make logs`        |
+| 修改后端后重新构建并启动   | `make restart`     |
+| 停止开发环境               | `make stop`        |
+| 重新打印初始化链接         | `make setup-token` |
 
-前端修改通过热更新生效。运行 `FRONTEND_PORT=0 make start` 可让 Docker 分配宿主机端口。需要手动打开浏览器时，用 `OPEN_BROWSER=false make start` 启动。
+前端修改通过热更新生效。运行 `FRONTEND_PORT=0 make start` 可选用一个空闲的宿主机端口。需要手动打开浏览器时，用 `OPEN_BROWSER=false make start` 启动；`SETUP_WAIT=false make start` 不等待初始化即返回。首次启动时选择的控制台 IP 保存在 `.runtime/dev-access.env` 中，`VPN_ACCESS_IP=<地址> make start` 可修改它。控制台只响应该地址和端口。开发环境使用明文 HTTP，因此只应在可信网络中使用非回环地址。
 
 Compose 将后端数据保存在 `auth-data` 卷中。先停止服务，再备份整个卷，一并保存 `auth.sqlite` 和 `master.key`。
 
@@ -98,10 +98,8 @@ make check
 
 ## 文档索引
 
-| 主题                         | 指南                                                                                                                                                                                                           |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 控制台、API 服务端与节点代理 | [前端](app/frontend/README.zh-CN.md) · [后端配置与数据](app/backend/README.zh-CN.md) · [代理使用](app/agent/README.zh-CN.md)                                                                                   |
-| 工具链、部署包与 CI          | [开发与发布](docs/releasing.zh-CN.md)                                                                                                                                                                          |
-| 功能设计                     | [节点注册与控制通道](docs/nodes-design.zh-CN.md) · [软件商店、证书与本地化](docs/platform-design.zh-CN.md)                                                                                                     |
-| HTTP API 契约                | [认证](app/frontend/docs/auth-api.zh-CN.md) · [节点与代理](app/frontend/docs/nodes-api.zh-CN.md) · [软件商店](app/frontend/docs/apps-api.zh-CN.md) · [证书与 DNS 服务商](app/frontend/docs/certs-api.zh-CN.md) |
-| VPN 部署参考                 | [软路由配置](docker/soft-router/README.zh-CN.md) · [AmneziaWG 节点镜像](docker/node/amneziawg/README.zh-CN.md)                                                                                                 |
+| 主题                         | 指南                                                                                                                         |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| 控制台、API 服务端与节点代理 | [前端](app/frontend/README.zh-CN.md) · [后端配置与数据](app/backend/README.zh-CN.md) · [代理使用](app/agent/README.zh-CN.md) |
+| 工具链、部署包与 CI          | [开发与发布](docs/releasing.zh-CN.md)                                                                                        |
+| VPN 部署参考                 | [软路由配置](docker/soft-router/README.zh-CN.md) · [AmneziaWG 节点镜像](docker/node/amneziawg/README.zh-CN.md)               |

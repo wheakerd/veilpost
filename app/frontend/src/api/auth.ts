@@ -25,8 +25,8 @@ export interface TwoFactorSetup {
 }
 
 export class AuthApiError extends Error {
-    // field names the rejected setting of INVALID_SETTING and SETTING_REQUIRED
-    // (docs/apps-api.md); it is a manifest key, never a value.
+    // field names the rejected setting of INVALID_SETTING and SETTING_REQUIRED;
+    // it is a manifest key, never a value.
     constructor(
         public code: string,
         public field?: string,
@@ -215,6 +215,19 @@ function authenticated(data: unknown, twoFactorEnabled?: boolean) {
 }
 
 export const authApi = {
+    /** The expiry of a valid first-run setup token. */
+    async checkSetupToken(token: string) {
+        const data = await request('/setup/check', { token })
+        if (!isRecord(data) || !isDate(data.expiresAt)) return invalidResponse()
+        return data.expiresAt
+    },
+    /** Creates the first administrator and signs it in. */
+    async completeSetup(token: string, username: string, password: string) {
+        return authenticated(
+            await request('/setup', { token, username, password }),
+            false,
+        )
+    },
     async session() {
         try {
             return parseSession(await request('/session'))

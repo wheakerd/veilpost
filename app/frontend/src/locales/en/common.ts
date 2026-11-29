@@ -14,6 +14,7 @@ export default {
     routes: {
         login: 'Sign in',
         verify: 'Two-step verification',
+        setup: 'Setup',
         overview: 'Network overview',
         nodes: 'VPN nodes',
         appearance: 'Preferences',

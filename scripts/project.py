@@ -7,7 +7,9 @@ from tooling import BACKEND, AGENT, agent_make, backend_make, frontend, go_binar
 
 HELP = """Veilpost — root commands
   make install   Install locked frontend and Go dependencies
-  make start     Start Docker Compose frontend/backend (see make admin-create)
+  make start     Start Docker Compose frontend/backend; asks for the console IP on the first start
+                 and prints a setup link until the first administrator exists (SETUP_WAIT=false skips)
+  make setup-token  Print a single-use setup link for the first administrator, renewing it until used
   make stop      Stop only this repository's owned development processes
   make restart   Restart both services (backend rebuilds on startup)
   make status    Show both process and HTTP readiness states

@@ -15,6 +15,7 @@ const common = {
     routes: {
         login: '登录',
         verify: '两步验证',
+        setup: '初始化',
         overview: '网络概览',
         nodes: 'VPN 节点',
         appearance: '偏好设置',

@@ -10,7 +10,8 @@ export default {
         expired: 'Your sign-in or verification has expired. Sign in again.',
         retry: 'Retry connection',
         setupRequired:
-            'No administrator exists yet. Run {command} in a terminal in the project directory on this machine to create one.',
+            'No administrator exists yet. Open the setup link that {command} prints in the terminal, or enter the token from it.',
+        openSetup: 'Enter a setup token',
         recheck: 'I’ve created an account, check again',
         username: 'Username',
         missingCredentials: 'Enter your username and password.',
@@ -18,6 +19,29 @@ export default {
         signingIn: 'Signing in…',
         submit: 'Sign in',
         helpContact: 'Can’t sign in? Contact your console administrator',
+    },
+    setup: {
+        step: 'First-time setup',
+        title: 'Create the administrator',
+        description:
+            'This is the console’s first administrator account. You’re signed in when it’s created; then turn on two-step verification.',
+        checking: 'Checking the setup link…',
+        remaining: 'Setup link expires in {time}',
+        expired:
+            'This setup link has expired. The command waiting in the terminal has printed a new link; open it or paste its token.',
+        tokenLabel: 'Setup token',
+        tokenHelp:
+            'Printed in the terminal by {command}; it works once and expires after 15 minutes',
+        tokenRequired: 'Enter the setup token.',
+        usernameHelp:
+            '3–64 ASCII letters, digits, dots, underscores, or hyphens',
+        passwordHelp: 'At least 12 characters',
+        confirmLabel: 'Enter the password again',
+        missingFields: 'Enter a username and the password twice.',
+        passwordMismatch: 'The passwords don’t match.',
+        creating: 'Creating…',
+        submit: 'Create and sign in',
+        back: 'Back to sign-in',
     },
     verify: {
         step: 'One-time code',

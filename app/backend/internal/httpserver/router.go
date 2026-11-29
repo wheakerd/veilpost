@@ -34,6 +34,10 @@ func NewRouter(logger *slog.Logger, trustedProxies []string, handlers Handlers) 
 	router.RedirectTrailingSlash = false
 	router.RedirectFixedPath = false
 	router.Use(requestLog(logger), recoverPanic(logger), responseHeaders())
+	if handlers.Auth != nil {
+		// Registered before any route, so it covers every API group.
+		router.Use(handlers.Auth.RequireHost())
+	}
 
 	router.GET("/api/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "veilpost"})

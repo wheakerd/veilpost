@@ -13,6 +13,13 @@ export default {
         'This recovery code is invalid or already used. Try another one.',
     CHALLENGE_EXPIRED: 'This verification has expired. Sign in again.',
     SETUP_EXPIRED: 'This setup has expired. Start again.',
+    SETUP_TOKEN_INVALID:
+        'This setup token is invalid, already used, or expired. Use the latest link or token printed in the terminal.',
+    SETUP_COMPLETE:
+        'The console already has an administrator, so setup is complete. Sign in instead.',
+    INVALID_USERNAME:
+        'Usernames are 3–64 ASCII letters, digits, dots, underscores, or hyphens and start with a letter or digit.',
+    MISDIRECTED_REQUEST: 'Open the console at the address it was set up for.',
     SESSION_EXPIRED: 'Your session has expired. Sign in again.',
     TOO_MANY_ATTEMPTS: 'Too many attempts. Try again later.',
     SERVICE_UNAVAILABLE:

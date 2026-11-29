@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"mime"
+	"net/netip"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -63,10 +65,36 @@ func (h *Handler) RequireWrite(c *gin.Context) bool {
 	origin, err := url.Parse(c.GetHeader("Origin"))
 	contentType, _, _ := mime.ParseMediaType(c.GetHeader("Content-Type"))
 	if err != nil || origin.Host == "" || origin.Host != c.Request.Host || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" ||
-		(!h.Development && origin.Scheme != "https") || (h.Development && origin.Scheme != "http" && origin.Scheme != "https") ||
+		(!h.Development && origin.Scheme != "https" && !loopbackHTTP(origin)) || (h.Development && origin.Scheme != "http" && origin.Scheme != "https") ||
 		(h.PublicOrigin != "" && c.GetHeader("Origin") != h.PublicOrigin) || c.GetHeader("X-Requested-With") != "Veilpost" || contentType != "application/json" {
 		c.AbortWithStatusJSON(403, gin.H{"code": "REQUEST_FAILED"})
 		return false
 	}
 	return true
+}
+
+// loopbackHTTP reports whether origin is plain HTTP on a loopback IP
+// address, which production accepts because the traffic never leaves the
+// host.
+func loopbackHTTP(origin *url.URL) bool {
+	address, err := netip.ParseAddr(origin.Hostname())
+	return err == nil && origin.Scheme == "http" && address.Unmap().IsLoopback()
+}
+
+// RequireHost rejects requests whose Host is not the configured access
+// address with 421, so the console answers only under the address it was
+// set up for. Health and readiness checks are exempt: they reveal nothing
+// and are probed through container and loopback addresses.
+func (h *Handler) RequireHost() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if h.AccessHost == "" || strings.EqualFold(c.Request.Host, h.AccessHost) {
+			c.Next()
+			return
+		}
+		if path := c.Request.URL.Path; path == "/api/health" || path == "/api/ready" {
+			c.Next()
+			return
+		}
+		c.AbortWithStatusJSON(421, gin.H{"code": "MISDIRECTED_REQUEST"})
+	}
 }

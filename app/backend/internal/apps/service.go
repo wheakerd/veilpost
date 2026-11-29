@@ -1,7 +1,7 @@
-// Package apps implements the software store (docs/platform-design.md,
-// section 2): a built-in catalog of VPN software and its installation state.
-// Installing an app enables it in the console; deploying it to nodes depends
-// on node phase 2 and is not implemented.
+// Package apps implements the software store: a built-in catalog of VPN
+// software and its installation state. Installing an app enables it in the
+// console; deploying it to nodes depends on node phase 2 and is not
+// implemented.
 package apps
 
 import (

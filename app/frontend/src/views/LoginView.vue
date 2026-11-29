@@ -112,8 +112,15 @@ async function submit() {
             class="form-notice setup-required"
             role="status"
         >
-            <template #command><code>make admin-create</code></template>
+            <template #command><code>make setup-token</code></template>
         </I18nT>
+        <ElButton
+            v-if="auth.setupRequired"
+            class="retry-connection"
+            type="primary"
+            @click="router.push('/setup')"
+            >{{ t('auth.login.openSetup') }}</ElButton
+        >
         <ElButton
             v-if="auth.setupRequired"
             class="retry-connection"

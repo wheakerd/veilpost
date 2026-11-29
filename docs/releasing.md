@@ -6,9 +6,9 @@ The Makefile in the repository root is the shared entry point for local developm
 
 ## Development and checks
 
-`make start` / `stop` / `restart` / `status` / `logs` manage this project's Docker Compose services. In Compose, the backend trusts client addresses forwarded by the frontend proxy within the private network range (`VPN_TRUSTED_PROXIES`); this is for development only. The frontend is mapped to local port 3000 by default, and the backend host port is assigned dynamically; containers reach each other through the service name `backend:8080`. `FRONTEND_PORT=0` picks a random mapping for the frontend, and `OPEN_BROWSER=false` stops the host browser from opening automatically.
+`make start` / `stop` / `restart` / `status` / `logs` manage this project's Docker Compose services. In Compose, the backend trusts client addresses forwarded by the frontend proxy within the private network range (`VPN_TRUSTED_PROXIES`); this is for development only. The frontend is published on the console IP (asked on the first start, default `127.0.0.1`, saved in `.runtime/dev-access.env`, changed with `VPN_ACCESS_IP`) and port 3000 by default, and the backend host port is assigned dynamically; containers reach each other through the service name `backend:8080`. The backend receives the same address as `VPN_ACCESS_IP` and `VPN_ACCESS_PORT` and answers only requests for it. `FRONTEND_PORT=0` picks a free port for the frontend, and `OPEN_BROWSER=false` stops the host browser from opening automatically.
 
-On first use, run `make admin-create`: in a terminal you enter the username and password interactively; in a non-interactive environment a random password is generated automatically and the username defaults to `admin`. To generate one explicitly, use `make admin-create GENERATE_PASSWORD=1 USERNAME=admin`. This command uses the shell directly and does not depend on Python; all credentials are passed to the backend on standard input and never appear on the command line. Real accounts and sessions are stored in the `auth-data` named volume, and rebuilding or stopping containers does not delete the data. Backups must include the SQLite file and `master.key`; do not use `docker compose down -v` to clear development data.
+While no administrator exists, `make start` prints a single-use setup link (valid for 15 minutes), opens it in the browser, and waits: it prints a new link whenever the current one expires and, once the administrator is created on the setup page, prints the next steps. `make setup-token` runs the same wait on its own, and `SETUP_WAIT=false` or `CI` skips it. The link carries the token in the URL fragment, which the browser never sends to the server; the page removes it from the address bar at once. Alternatively, run `make admin-create`: in a terminal you enter the username and password interactively; in a non-interactive environment a random password is generated automatically and the username defaults to `admin`. To generate one explicitly, use `make admin-create GENERATE_PASSWORD=1 USERNAME=admin`. This command uses the shell directly and does not depend on Python; all credentials are passed to the backend on standard input and never appear on the command line. Real accounts and sessions are stored in the `auth-data` named volume, and rebuilding or stopping containers does not delete the data. Backups must include the SQLite file and `master.key`; do not use `docker compose down -v` to clear development data.
 
 Frontend source is mounted into the container with HMR support; after backend changes, run `make restart` to rebuild. The VPN deployment reference configuration in `docker/soft-router/` is not part of this stack.
 
@@ -17,12 +17,20 @@ Frontend source is mounted into the container with HMR support; after backend ch
 Use the release archives that match the host architecture (`amd64` or `arm64`). Verify the downloaded archives against `SHA256SUMS` before extracting them.
 
 1. Run `veilpost-api` under a dedicated account through the host service manager. Use a persistent data directory such as `/var/lib/veilpost`. [Backend configuration](../app/backend/README.md#configuration)
-2. Serve the frontend static assets over HTTPS with a History fallback. Proxy `/api/` to the backend and configure `VPN_PUBLIC_ORIGIN` and `VPN_TRUSTED_PROXIES` for the deployment. Set the proxy read timeout above 25 seconds for agent long polls.
+2. Serve the frontend static assets over HTTPS with a History fallback. Proxy `/api/` to the backend and configure `VPN_PUBLIC_ORIGIN` (or `VPN_ACCESS_IP` and `VPN_ACCESS_PORT`) and `VPN_TRUSTED_PROXIES` for the deployment. Set the proxy read timeout above 25 seconds for agent long polls.
 3. Run `veilpost-agent` directly on each node host. Register the node's signed APT package sources when enabling Docker Engine installation. [Node agent setup](../app/agent/README.md)
 
 ## Creating an administrator in production
 
-The Linux backend release package includes `admin-create.sh`, which runs when placed in the same directory as `veilpost-api`. Use the backend service's data directory and service user:
+To create the first administrator in the browser, run the setup command with the backend service's environment and service user. It prints a single-use setup link and waits, renewing the link every 15 minutes, until the administrator exists:
+
+```bash
+VPN_DATA_DIR=/var/lib/veilpost VPN_PUBLIC_ORIGIN=https://console.example ./veilpost-api setup-token --wait
+```
+
+Without `VPN_PUBLIC_ORIGIN` (or `VPN_ACCESS_IP` and `VPN_ACCESS_PORT`), the command prints the link as a path to open on the console's address. Ctrl+C stops waiting; the last link stays valid until it expires.
+
+To create the administrator in the terminal instead, use `admin-create.sh`: the Linux backend release package includes it, and it runs when placed in the same directory as `veilpost-api`. Use the backend service's data directory and service user:
 
 ```bash
 VPN_DATA_DIR=/var/lib/veilpost GENERATE_PASSWORD=1 USERNAME=admin sh ./admin-create.sh

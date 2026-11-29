@@ -43,6 +43,33 @@ export const test = base.extend<{ account: Account }>({
     },
 })
 
+// A first-run setup token from the setup console (port 4174), issued by the
+// real command as an operator would run it.
+export function issueSetupToken() {
+    const info = JSON.parse(
+        readFileSync(resolve(root, '.runtime/e2e/setup/session.json'), 'utf8'),
+    )
+    const output = execFileSync(
+        resolve(root, 'app/backend/bin/veilpost-api'),
+        ['setup-token', '--json'],
+        {
+            env: {
+                ...process.env,
+                VPN_ENV: 'development',
+                VPN_DATA_DIR: info.dataDir,
+                VPN_ACCESS_IP: '127.0.0.1',
+                VPN_ACCESS_PORT: '4174',
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+        },
+    ).toString()
+    return JSON.parse(output) as {
+        event: string
+        token?: string
+        url?: string
+    }
+}
+
 // Signing out lives in the account centre, which opens from the top bar.
 export async function signOut(page: Page) {
     await page.getByRole('button', { name: '打开个人中心' }).click()

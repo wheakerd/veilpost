@@ -14,6 +14,7 @@ export default {
     routes: {
         login: '登入',
         verify: '兩步驟驗證',
+        setup: '初始化',
         overview: '網路概覽',
         nodes: 'VPN 節點',
         appearance: '偏好設定',

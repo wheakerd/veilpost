@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-节点代理程序使用一次性令牌注册，通过 Ed25519 签名轮询上报状态，并在已启用安装的宿主机接收 Docker Engine 安装任务。[节点设计](../../docs/nodes-design.zh-CN.md) · [接口契约](../frontend/docs/nodes-api.zh-CN.md)
+节点代理程序使用一次性令牌注册，通过 Ed25519 签名轮询上报状态，并在已启用安装的宿主机接收 Docker Engine 安装任务。
 
 纯 Go 标准库实现，无第三方依赖，`CGO_ENABLED=0` 构建为单个二进制。Go 版本与 `app/backend/.go-version` 一致，模块路径为 `github.com/wheakerd/veilpost/app/agent`。
 

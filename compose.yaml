@@ -14,6 +14,10 @@ services:
       VPN_HTTP_ADDR: 0.0.0.0:8080
       VPN_DATA_DIR: /data
       VPN_SHUTDOWN_TIMEOUT: 10s
+      # The only address the console answers under: the published frontend
+      # (scripts/compose.py sets both from the IP chosen on the first start).
+      VPN_ACCESS_IP: ${VPN_ACCESS_IP:-127.0.0.1}
+      VPN_ACCESS_PORT: ${VPN_ACCESS_PORT:-3000}
       # Development only: the frontend container proxies /api from a private
       # container network address, so its X-Forwarded-For identifies the browser.
       VPN_TRUSTED_PROXIES: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
@@ -45,8 +49,8 @@ services:
         condition: service_healthy
     ports:
       - target: 3000
-        published: ${FRONTEND_PORT:-3000}
-        host_ip: 127.0.0.1
+        published: ${VPN_ACCESS_PORT:-3000}
+        host_ip: ${VPN_ACCESS_IP:-127.0.0.1}
     volumes:
       - ./app/frontend:/app/frontend:z
       - frontend-modules:/app/frontend/node_modules

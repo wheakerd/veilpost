@@ -10,6 +10,8 @@ defineProps<{
     disabled?: boolean
     placeholder?: string
     autocomplete?: 'current-password' | 'new-password'
+    // A hint under the field, such as the password rules.
+    help?: string
 }>()
 const model = defineModel<string>({ required: true })
 const visible = ref(false)
@@ -47,7 +49,11 @@ function readCapsLock(event: Event) {
             required
             maxlength="256"
             :disabled="disabled"
-            :aria-describedby="capsLock ? `${id}-caps` : undefined"
+            :aria-describedby="
+                [capsLock ? `${id}-caps` : '', help ? `${id}-help` : '']
+                    .filter(Boolean)
+                    .join(' ') || undefined
+            "
             @keydown="readCapsLock"
             @keyup="readCapsLock"
             @mousedown="readCapsLock"
@@ -77,5 +83,6 @@ function readCapsLock(event: Event) {
                 </button>
             </template>
         </ElInput>
+        <small v-if="help" :id="`${id}-help`">{{ help }}</small>
     </div>
 </template>

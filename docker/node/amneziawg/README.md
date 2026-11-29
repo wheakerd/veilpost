@@ -137,5 +137,5 @@ SELinux hosts may need `label=disable` added to `security_opt`, or a suitable la
 
 ## Boundaries
 
-- This image currently runs standalone: the server keys and the first client are generated inside the container. The onboarding approach in `docs/nodes-design.md`, where the console generates client private keys and `veilpost-agent` delivers the configuration, is not yet implemented; at that point the scripts will need a startup mode in which the server configuration is provided externally.
+- This image currently runs standalone: the server keys and the first client are generated inside the container. The planned onboarding approach, where the console generates client private keys and `veilpost-agent` delivers the configuration, is not yet implemented; at that point the scripts will need a startup mode in which the server configuration is provided externally.
 - The checks for this directory cover only the image build, binary versions, and offline state generation; no tunnel was started and no client connected on a real node, so they cannot be used to infer that any node works.

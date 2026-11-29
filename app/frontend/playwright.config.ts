@@ -15,6 +15,8 @@ export default defineConfig({
     projects: [
         {
             name: 'desktop',
+            // First-run setup needs a console without accounts (project setup).
+            testIgnore: 'setup.spec.ts',
             use: {
                 ...devices['Desktop Chrome'],
                 // The interface follows the browser language; tests that do not set
@@ -25,6 +27,7 @@ export default defineConfig({
         },
         {
             name: 'mobile',
+            testIgnore: 'setup.spec.ts',
             use: {
                 ...devices['Desktop Chrome'],
                 locale: 'zh-CN',
@@ -33,12 +36,34 @@ export default defineConfig({
                 hasTouch: true,
             },
         },
+        {
+            // A separate console whose database has no account yet; setup
+            // succeeds there once, so its tests run in order.
+            name: 'setup',
+            testMatch: 'setup.spec.ts',
+            use: {
+                ...devices['Desktop Chrome'],
+                baseURL: 'http://127.0.0.1:4174',
+                locale: 'zh-CN',
+                viewport: { width: 1440, height: 1000 },
+            },
+        },
     ],
-    webServer: {
-        command: 'python3 ../../scripts/e2e-server.py',
-        url: 'http://127.0.0.1:4173',
-        env: { OPEN_BROWSER: 'false' },
-        timeout: 180_000,
-        reuseExistingServer: false,
-    },
+    webServer: [
+        {
+            command: 'python3 ../../scripts/e2e-server.py',
+            url: 'http://127.0.0.1:4173',
+            env: { OPEN_BROWSER: 'false' },
+            timeout: 180_000,
+            reuseExistingServer: false,
+        },
+        {
+            command:
+                'python3 ../../scripts/e2e-server.py --instance setup --port 4174',
+            url: 'http://127.0.0.1:4174',
+            env: { OPEN_BROWSER: 'false' },
+            timeout: 180_000,
+            reuseExistingServer: false,
+        },
+    ],
 })

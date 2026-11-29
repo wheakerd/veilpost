@@ -1,6 +1,5 @@
-// Keys are the error codes returned by the backend (docs/auth-api.md,
-// docs/nodes-api.md, docs/apps-api.md). Unknown codes are shown as
-// REQUEST_FAILED.
+// Keys are the error codes returned by the backend. Unknown codes are shown
+// as REQUEST_FAILED.
 const errors = {
     INVALID_CREDENTIALS: '账号或密码不正确，请重新输入。',
     INVALID_PASSWORD: '当前密码不正确，请重新输入。',
@@ -11,6 +10,12 @@ const errors = {
     INVALID_RECOVERY_CODE: '恢复码无效或已使用，请尝试其他恢复码。',
     CHALLENGE_EXPIRED: '本次验证已过期，请重新登录。',
     SETUP_EXPIRED: '本次绑定已过期，请重新开始设置。',
+    SETUP_TOKEN_INVALID:
+        '初始化令牌无效、已使用或已过期，请使用终端中最新打印的链接或令牌。',
+    SETUP_COMPLETE: '控制台已有管理员，初始化已完成，请直接登录。',
+    INVALID_USERNAME:
+        '账号需为 3–64 位 ASCII 字母、数字、点、下划线或连字符，并以字母或数字开头。',
+    MISDIRECTED_REQUEST: '请通过控制台设定的地址访问。',
     SESSION_EXPIRED: '登录状态已失效，请重新登录。',
     TOO_MANY_ATTEMPTS: '尝试次数过多，请稍后再试。',
     SERVICE_UNAVAILABLE: '认证服务暂不可用，请稍后重试。',

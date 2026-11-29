@@ -17,7 +17,7 @@ import (
 
 // migrations[i] upgrades the schema from user_version i to i+1. Append new
 // steps; never edit a released one.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6}
 
 const schemaV1 = `
 CREATE TABLE IF NOT EXISTS users (
@@ -112,6 +112,13 @@ CREATE TABLE IF NOT EXISTS node_docker (
  job_status TEXT CHECK(job_status IN ('queued','running','succeeded','already_installed','failed')),
  job_at INTEGER, job_error TEXT
 );
+`
+
+// schemaV6 adds the one-time tokens that let a browser create the first
+// administrator (setup.go). Only SHA-256 hashes are stored.
+const schemaV6 = `
+CREATE TABLE IF NOT EXISTS setup_tokens (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS setup_tokens_expiry ON setup_tokens(expires_at);
 `
 
 type User struct {
@@ -247,15 +254,25 @@ func validPassword(password string) bool {
 	return utf8.RuneCountInString(password) >= 12 && len(password) <= 256
 }
 
+// CreateUser is the local administrator path (admin-create). Any account
+// completes first-run setup, so the setup tokens are deleted with it.
 func (s *Service) CreateUser(ctx context.Context, username, password string) error {
 	if !usernamePattern.MatchString(username) || !validPassword(password) {
 		return fmt.Errorf("username must be 3–64 ASCII letters/digits/._-; password must contain at least 12 characters and at most 256 bytes")
 	}
-	_, err := s.db.ExecContext(ctx, "INSERT INTO users(id,username,password_hash) VALUES(?,?,?)", randomToken(16), username, hashPassword(password))
+	hash := hashPassword(password)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, "INSERT INTO users(id,username,password_hash) VALUES(?,?,?)", randomToken(16), username, hash); err != nil {
 		return fmt.Errorf("cannot create account (the username may already exist)")
 	}
-	return nil
+	if _, err = tx.ExecContext(ctx, "DELETE FROM setup_tokens"); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ResetPassword is the local administrator recovery path. It replaces the
@@ -303,11 +320,12 @@ func (s *Service) resetAccount(ctx context.Context, username string, twoFactor b
 	return tx.Commit()
 }
 
-// Prune removes expired sessions, pending setups, rate-limit buckets, node
-// enrollment tokens (used or not) and remembered agent request nonces.
+// Prune removes expired sessions, pending setups, rate-limit buckets, setup
+// tokens, node enrollment tokens (used or not) and remembered agent request
+// nonces.
 func (s *Service) Prune(ctx context.Context) error {
 	now := s.now().UnixMilli()
-	for _, table := range []string{"sessions", "setups", "attempts", "node_enrollments", "agent_nonces"} {
+	for _, table := range []string{"sessions", "setups", "attempts", "setup_tokens", "node_enrollments", "agent_nonces"} {
 		if _, err := s.db.ExecContext(ctx, "DELETE FROM "+table+" WHERE expires_at<=?", now); err != nil {
 			return err
 		}
