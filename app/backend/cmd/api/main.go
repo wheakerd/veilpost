@@ -23,6 +23,7 @@ import (
 	"github.com/wheakerd/veilpost/app/backend/internal/config"
 	"github.com/wheakerd/veilpost/app/backend/internal/httpserver"
 	"github.com/wheakerd/veilpost/app/backend/internal/nodes"
+	"github.com/wheakerd/veilpost/app/backend/internal/proxy"
 	"github.com/wheakerd/veilpost/app/backend/internal/setup"
 )
 
@@ -80,6 +81,15 @@ func run(listenFile string) error {
 	defer stop()
 
 	go pruneExpired(ctx, authentication, logger)
+	if cfg.ProxyAdmin != "" {
+		// The production stack's Caddy proxy is configured only by this
+		// process, through its admin API on the internal network.
+		manager, err := proxy.New(proxy.Options{AdminURL: cfg.ProxyAdmin, Site: proxy.Site{IP: cfg.AccessIP}, Logger: logger})
+		if err != nil {
+			return fmt.Errorf("configure the proxy: %w", err)
+		}
+		go manager.Run(ctx)
+	}
 	authHandler := &auth.Handler{Service: authentication, Development: cfg.Development, PublicOrigin: cfg.PublicOrigin, AccessHost: cfg.AccessHost, Logger: logger}
 	nodeService := nodes.New(authentication)
 	catalog, err := apps.LoadCatalog()

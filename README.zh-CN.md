@@ -23,7 +23,12 @@
 
 ## 快速开始
 
-将发布包直接安装到 Linux 宿主机。[宿主机安装说明](docs/releasing.zh-CN.md#在-linux-宿主机安装)
+要在 Linux 服务器上运行 Veilpost，下载某个版本的安装脚本并以 root 身份运行。它会按需安装 Docker、启动控制台，并打印创建首个管理员的初始化链接。[安装与运维 Veilpost](docs/install.zh-CN.md)
+
+```bash
+curl -fLO https://github.com/wheakerd/veilpost/releases/download/v0.1.0/veilpost-v0.1.0-install.sh
+sudo sh veilpost-v0.1.0-install.sh
+```
 
 使用 Compose 进行本地开发时，准备 Git、Docker（含 Compose 插件）、GNU Make 和 Python 3.11 或更高版本。
 
@@ -94,12 +99,13 @@ make check
 
 安装依赖后，可用 `make native-start` 和 `make native-stop` 启停原生调试环境。原生模式使用独立的数据目录。切换模式前先停止当前环境，释放前端默认端口 3000。
 
-运行 `make build` 生成前端静态文件以及 `veilpost-api` 和 `veilpost-agent` 二进制文件。`make release VERSION=v0.1.0` 在 `dist/releases/v0.1.0/` 中生成版本归档与校验和，后端和节点代理分别提供 Linux `amd64` 和 `arm64` 构建。推送版本标签会触发 GitHub Actions 发布工作流，CI 通过后发布这些归档。
+运行 `make build` 生成前端静态文件以及 `veilpost-api` 和 `veilpost-agent` 二进制文件。`make release VERSION=v0.1.0` 为 Linux `amd64` 和 `arm64` 构建后端与代理镜像、安装脚本与部署包，以及节点代理归档，连同校验和输出到 `dist/releases/v0.1.0/` 和 `dist/images/v0.1.0/`。推送版本标签会触发 GitHub Actions 发布工作流：运行 CI，把镜像发布到 GitHub Container Registry，然后发布版本。
 
 ## 文档索引
 
 | 主题                         | 指南                                                                                                                         |
 | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | 控制台、API 服务端与节点代理 | [前端](app/frontend/README.zh-CN.md) · [后端配置与数据](app/backend/README.zh-CN.md) · [代理使用](app/agent/README.zh-CN.md) |
+| 生产安装与运维               | [安装与运维 Veilpost](docs/install.zh-CN.md)                                                                                 |
 | 工具链、部署包与 CI          | [开发与发布](docs/releasing.zh-CN.md)                                                                                        |
 | VPN 部署参考                 | [软路由配置](docker/soft-router/README.zh-CN.md) · [AmneziaWG 节点镜像](docker/node/amneziawg/README.zh-CN.md)               |

@@ -1,0 +1,9 @@
+{
+    "admin": {
+        "listen": "caddy-admin:2019",
+        "origins": ["caddy-admin:2019"],
+        "enforce_origin": true,
+        "config": { "persist": false }
+    },
+    "logging": { "logs": { "default": { "exclude": ["admin.api"] } } }
+}

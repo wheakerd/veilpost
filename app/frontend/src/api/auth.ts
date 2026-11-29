@@ -1,6 +1,12 @@
 import { i18n, isErrorCode } from '@/i18n'
 import { authActivity } from './activity'
 
+// The command that prints a setup link: the production build runs in the
+// Compose stack that the veilpost manager operates; development uses make.
+export const setupCommand = import.meta.env.PROD
+    ? 'veilpost setup-token'
+    : 'make setup-token'
+
 export interface AuthUser {
     id: string
     username: string

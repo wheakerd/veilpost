@@ -23,7 +23,12 @@ English | [简体中文](README.zh-CN.md)
 
 ## Quick start
 
-Install the release packages directly on a Linux host. [Host installation](docs/releasing.md#install-on-a-linux-host)
+To run Veilpost on a Linux server, download the installer of a release and run it as root. It installs Docker if needed, starts the console, and prints a setup link for the first administrator. [Install and operate Veilpost](docs/install.md)
+
+```bash
+curl -fLO https://github.com/wheakerd/veilpost/releases/download/v0.1.0/veilpost-v0.1.0-install.sh
+sudo sh veilpost-v0.1.0-install.sh
+```
 
 For local Compose development, you'll need Git, Docker with the Compose plugin, GNU Make, and Python 3.11 or newer.
 
@@ -94,12 +99,13 @@ To run the browser tests with an installed Chrome, use `PLAYWRIGHT_CHANNEL=chrom
 
 After installing dependencies, use `make native-start` and `make native-stop` for native debugging. Native mode uses a separate data directory. Stop the current stack before switching modes to free the default frontend port, 3000.
 
-Run `make build` to generate the frontend assets and the `veilpost-api` and `veilpost-agent` binaries. `make release VERSION=v0.1.0` creates versioned archives and checksums in `dist/releases/v0.1.0/`, with Linux `amd64` and `arm64` builds for the API server and the node agent. Pushing a version tag triggers the GitHub Actions release workflow, which runs CI before publishing the archives.
+Run `make build` to generate the frontend assets and the `veilpost-api` and `veilpost-agent` binaries. `make release VERSION=v0.1.0` builds the backend and proxy images for Linux `amd64` and `arm64`, the installer and deployment bundle, and the node agent archives, with checksums, in `dist/releases/v0.1.0/` and `dist/images/v0.1.0/`. Pushing a version tag triggers the GitHub Actions release workflow, which runs CI, publishes the images to GitHub Container Registry, and then publishes the release.
 
 ## Documentation
 
 | Topic                                   | Guides                                                                                                                            |
 | --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | Console, API server, and node agent     | [Frontend](app/frontend/README.md) · [Backend configuration and data](app/backend/README.md) · [Agent usage](app/agent/README.md) |
+| Production installation and operation   | [Install and operate Veilpost](docs/install.md)                                                                                   |
 | Toolchains, deployment packages, and CI | [Development and releases](docs/releasing.md)                                                                                     |
 | VPN deployment references               | [Soft-router configurations](docker/soft-router/README.md) · [AmneziaWG node image](docker/node/amneziawg/README.md)              |

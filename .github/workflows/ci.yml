@@ -75,3 +75,32 @@ jobs:
             - name: Remove only the disposable CI stack and its test data
               if: always()
               run: docker compose -p veilpost-ci down --volumes --remove-orphans
+
+    production:
+        needs: check
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        env:
+            VPN_COMPOSE_PROJECT: veilpost-ci-prod
+            # Locally built images instead of the digests a release pins.
+            VPN_BACKEND_IMAGE: veilpost-ci-prod-backend:ci
+            VPN_PROXY_IMAGE: veilpost-ci-prod-proxy:ci
+            VPN_SETUP_WAIT: 'false'
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Build the production images
+              run: |
+                  docker build --file docker/backend/Dockerfile --build-context gomodcache=docker/backend/cache --tag "$VPN_BACKEND_IMAGE" .
+                  docker build --file docker/proxy/Dockerfile --tag "$VPN_PROXY_IMAGE" .
+            - name: Install the production stack with the installer
+              run: sh deploy/install.sh --dir "$RUNNER_TEMP/veilpost" --ip 127.0.0.1 --port random
+            - name: Verify setup, proxy routing and reconfiguration
+              run: python3 scripts/production-smoke.py "$RUNNER_TEMP/veilpost"
+            - name: Production stack diagnostics
+              if: failure()
+              run: sh "$RUNNER_TEMP/veilpost/veilpost" logs
+            - name: Remove only the disposable production stack and its test data
+              if: always()
+              run: docker compose -p veilpost-ci-prod down --volumes --remove-orphans

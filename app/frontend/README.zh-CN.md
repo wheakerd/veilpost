@@ -6,7 +6,7 @@ Vue 3 + TypeScript + Rsbuild 控制台，提供真实后端登录、两步验证
 
 ## Docker 开发
 
-在仓库根目录运行 `make start`。前端在 Compose 容器中运行，源码绑定挂载支持 HMR，`/api` 通过 `backend:8080` 转发到 Go 服务。首次使用时，`make start` 会打印一次性初始化链接；初始化页面（`/setup`）创建首个管理员并直接登录。页面从链接的 URL 片段读取令牌，随即把它从地址栏移除，只保存在页面内存中；没有链接时，页面要求输入 `make setup-token` 打印的令牌。也可以用 `make admin-create` 在终端中创建管理员。没有演示账号。
+在仓库根目录运行 `make start`。前端在 Compose 容器中运行，源码绑定挂载支持 HMR，`/api` 通过 `backend:8080` 转发到 Go 服务。首次使用时，`make start` 会打印一次性初始化链接；初始化页面（`/setup`）创建首个管理员并直接登录。页面从链接的 URL 片段读取令牌，随即把它从地址栏移除，只保存在页面内存中；没有链接时，页面要求输入 `make setup-token`（生产安装中为 `veilpost setup-token`，生产构建会显示该命令）打印的令牌。也可以用 `make admin-create` 在终端中创建管理员。没有演示账号。
 
 默认入口为 <http://127.0.0.1:3000>。`make status` 显示实际端口；`OPEN_BROWSER=false make start` 关闭宿主机自动打开浏览器。容器自身不会尝试启动浏览器。
 
@@ -99,4 +99,4 @@ tests/e2e/        真实后端浏览器测试
 tests/dev/        开发参数与语言包验证
 ```
 
-开发服务器关闭了按需编译，启动时编译全部路由分块，避免首次访问时分块请求落到 History 回退页面。部署 `dist/frontend/` 静态资源时需配置 History fallback 与 `/api` 反向代理。`bun run preview` 不会使用开发后端地址；它只用于静态产物预览。发布步骤见 [开发与发布](../../docs/releasing.zh-CN.md)。
+开发服务器关闭了按需编译，启动时编译全部路由分块，避免首次访问时分块请求落到 History 回退页面。生产构建由发布版的代理镜像（`docker/proxy/Dockerfile`）提供，带 History fallback，并把 `/api` 代理到后端。`bun run preview` 不会使用开发后端地址；它只用于静态产物预览。发布步骤见 [开发与发布](../../docs/releasing.zh-CN.md)。

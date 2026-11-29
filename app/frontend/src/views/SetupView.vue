@@ -4,7 +4,12 @@ import { useRoute, useRouter } from 'vue-router'
 import { I18nT, useI18n } from 'vue-i18n'
 import PasswordField from '@/components/PasswordField.vue'
 import AuthFeedback from '@/components/AuthFeedback.vue'
-import { authApi, AuthApiError, authErrorMessage } from '@/api/auth'
+import {
+    authApi,
+    AuthApiError,
+    authErrorMessage,
+    setupCommand,
+} from '@/api/auth'
 import { useAuthStore } from '@/stores/auth'
 import { useInterfaceMotion } from '@/composables/useInterfaceMotion'
 import { enterConsole, shake } from '@/composables/useSignInExit'
@@ -183,7 +188,9 @@ async function submit() {
                 keypath="auth.setup.tokenHelp"
                 tag="small"
             >
-                <template #command><code>make setup-token</code></template>
+                <template #command
+                    ><code>{{ setupCommand }}</code></template
+                >
             </I18nT>
         </div>
         <div class="form-field">

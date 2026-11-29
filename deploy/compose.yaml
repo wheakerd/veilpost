@@ -1,0 +1,105 @@
+# Veilpost production stack. install.sh copies this file to the installation
+# directory; settings come from the .env file beside it, which the veilpost
+# command maintains. Released copies pin both images by digest.
+name: veilpost
+
+services:
+    backend:
+        image: ${VPN_BACKEND_IMAGE:?released compose files pin the backend image by digest}
+        init: true
+        restart: unless-stopped
+        read_only: true
+        cap_drop: [ALL]
+        security_opt: ['no-new-privileges:true']
+        environment:
+            VPN_ENV: production
+            # Only on the control network, where only the proxy can reach it.
+            VPN_HTTP_ADDR: ${VPN_BACKEND_ADDRESS:-10.250.250.251}:8080
+            VPN_DATA_DIR: /data
+            VPN_LOG_LEVEL: ${VPN_LOG_LEVEL:-info}
+            VPN_SHUTDOWN_TIMEOUT: 10s
+            # The only address the console answers under: the proxy's published port.
+            VPN_ACCESS_IP: ${VPN_ACCESS_IP:-127.0.0.1}
+            VPN_ACCESS_PORT: ${VPN_ACCESS_PORT:?set VPN_ACCESS_PORT in .env}
+            # The backend configures Caddy through its admin API on the control network.
+            VPN_PROXY_ADMIN: http://caddy-admin:2019
+            # Only the proxy's fixed control address may forward client addresses.
+            VPN_TRUSTED_PROXIES: ${VPN_PROXY_ADDRESS:-10.250.250.250}
+        volumes:
+            - backend-data:/data
+        tmpfs:
+            - /tmp
+        networks:
+            # Outbound ACME and DNS provider requests.
+            default: {}
+            # Fixed, so that no dynamic address takes the proxy's.
+            control:
+                ipv4_address: ${VPN_BACKEND_ADDRESS:-10.250.250.251}
+        healthcheck:
+            test: ['CMD', '/usr/local/bin/veilpost-api', 'healthcheck']
+            interval: 5s
+            timeout: 3s
+            retries: 20
+            start_period: 5s
+        stop_grace_period: 15s
+
+    proxy:
+        image: ${VPN_PROXY_IMAGE:?released compose files pin the proxy image by digest}
+        restart: unless-stopped
+        read_only: true
+        cap_drop: [ALL]
+        security_opt: ['no-new-privileges:true']
+        ports:
+            # The only published port; the backend publishes none.
+            - target: 8443
+              published: ${VPN_ACCESS_PORT:?set VPN_ACCESS_PORT in .env}
+              host_ip: ${VPN_ACCESS_IP:-127.0.0.1}
+              protocol: tcp
+        volumes:
+            # Caddy's internal CA and certificates; never its configuration.
+            - proxy-data:/data
+        tmpfs:
+            - /tmp
+        networks:
+            edge: {}
+            control:
+                ipv4_address: ${VPN_PROXY_ADDRESS:-10.250.250.250}
+                # The admin API listens only on this name, which exists only here.
+                aliases: [caddy-admin]
+        healthcheck:
+            test:
+                [
+                    'CMD',
+                    'wget',
+                    '-q',
+                    '-O',
+                    '/dev/null',
+                    '--header',
+                    'Origin: http://caddy-admin:2019',
+                    'http://caddy-admin:2019/config/',
+                ]
+            interval: 5s
+            timeout: 3s
+            retries: 20
+            start_period: 5s
+
+networks:
+    default: {}
+    # Serves only the published port of the proxy.
+    edge: {}
+    # Backend and proxy only, without outside access. Change the range, with
+    # VPN_PROXY_ADDRESS and VPN_BACKEND_ADDRESS inside it, in .env only if it
+    # collides with a network of this host.
+    control:
+        internal: true
+        driver_opts:
+            # The host gets no address on this bridge, so host processes
+            # cannot reach the admin API or the backend either.
+            com.docker.network.bridge.inhibit_ipv4: 'true'
+        ipam:
+            config:
+                - subnet: ${VPN_CONTROL_SUBNET:-10.250.250.248/29}
+
+volumes:
+    backend-data:
+    proxy-data:

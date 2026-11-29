@@ -3,6 +3,8 @@ package config_test
 import (
 	"github.com/wheakerd/veilpost/app/backend/internal/config"
 	"log/slog"
+	"net/netip"
+	"strings"
 	"testing"
 	"time"
 )
@@ -112,10 +114,58 @@ func TestInvalidAccessAddressFails(t *testing.T) {
 		{"VPN_ACCESS_IP": "224.0.0.1", "VPN_ACCESS_PORT": "3000"},
 		{"VPN_ACCESS_IP": "127.0.0.1", "VPN_ACCESS_PORT": "0"}, {"VPN_ACCESS_IP": "127.0.0.1", "VPN_ACCESS_PORT": "65536"},
 		{"VPN_ACCESS_IP": "127.0.0.1", "VPN_ACCESS_PORT": "03000"},
-		{"VPN_ACCESS_IP": "127.0.0.1", "VPN_ACCESS_PORT": "3000", "VPN_PUBLIC_ORIGIN": "https://console.example"},
 	} {
 		if _, err := fromValues(values); err == nil {
 			t.Fatalf("%v: expected invalid configuration to fail", values)
 		}
+	}
+}
+
+func TestPublicOriginIsRetired(t *testing.T) {
+	// A leftover setting must stop the service instead of being ignored.
+	for _, values := range []map[string]string{
+		{"VPN_PUBLIC_ORIGIN": "https://console.example"},
+		{"VPN_ACCESS_IP": "127.0.0.1", "VPN_ACCESS_PORT": "3000", "VPN_PUBLIC_ORIGIN": "https://console.example"},
+	} {
+		if _, err := fromValues(values); err == nil || !strings.Contains(err.Error(), "VPN_ACCESS_IP") {
+			t.Fatalf("%v: expected VPN_PUBLIC_ORIGIN to be refused, got %v", values, err)
+		}
+	}
+}
+
+func TestAccessAddressParts(t *testing.T) {
+	cfg, err := fromValues(map[string]string{"VPN_ACCESS_IP": "::ffff:192.0.2.10", "VPN_ACCESS_PORT": "9000"})
+	if err != nil || cfg.AccessIP != netip.MustParseAddr("192.0.2.10") || cfg.AccessPort != 9000 {
+		t.Fatalf("got %v %d %v", cfg.AccessIP, cfg.AccessPort, err)
+	}
+	if cfg, err := fromValues(nil); err != nil || cfg.AccessIP.IsValid() || cfg.AccessPort != 0 {
+		t.Fatalf("no access address by default: %+v %v", cfg, err)
+	}
+}
+
+func TestProxyAdmin(t *testing.T) {
+	access := map[string]string{"VPN_ACCESS_IP": "127.0.0.1", "VPN_ACCESS_PORT": "3000"}
+	with := func(admin string) map[string]string {
+		values := map[string]string{"VPN_PROXY_ADMIN": admin}
+		for key, value := range access {
+			values[key] = value
+		}
+		return values
+	}
+	cfg, err := fromValues(with("http://caddy-admin:2019"))
+	if err != nil || cfg.ProxyAdmin != "http://caddy-admin:2019" {
+		t.Fatalf("got %q %v", cfg.ProxyAdmin, err)
+	}
+	if cfg, err := fromValues(access); err != nil || cfg.ProxyAdmin != "" {
+		t.Fatalf("no proxy is managed by default: %q %v", cfg.ProxyAdmin, err)
+	}
+	for _, admin := range []string{"caddy-admin:2019", "https://caddy-admin:2019", "http://caddy-admin", "http://caddy-admin:2019/config",
+		"http://user@caddy-admin:2019", "http://caddy-admin:2019?x=1", "http://:2019"} {
+		if _, err := fromValues(with(admin)); err == nil {
+			t.Fatalf("%q: expected invalid proxy admin address to fail", admin)
+		}
+	}
+	if _, err := fromValues(map[string]string{"VPN_PROXY_ADMIN": "http://caddy-admin:2019"}); err == nil {
+		t.Fatal("the proxy needs the access address")
 	}
 }

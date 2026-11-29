@@ -1,0 +1,575 @@
+#!/bin/sh
+# Veilpost manager: operates the production Compose stack installed beside
+# this script. POSIX sh only; it needs Docker with the Compose plugin, curl,
+# openssl and tar, which install.sh provides. Backend operations run inside
+# the backend container as `veilpost-api` commands.
+set +x
+set -eu
+LC_ALL=C
+export LC_ALL
+umask 077
+
+# Set by the release; empty in the repository.
+release_version=''
+release_repository='wheakerd/veilpost'
+
+fail() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+effective_uid() {
+    # /proc is available on Linux even if coreutils/id is not installed.
+    while read -r field real effective rest; do
+        if [ "$field" = 'Uid:' ]; then
+            printf '%s\n' "$effective"
+            return
+        fi
+    done </proc/self/status
+    return 1
+}
+
+as_root() {
+    if [ "$(effective_uid)" = 0 ]; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        if [ -t 0 ]; then sudo -- "$@"; else sudo -n -- "$@"; fi
+    else
+        fail 'This needs root or a working sudo.'
+    fi
+}
+
+# Docker directly when this user may use it, otherwise through sudo.
+run_docker() {
+    if [ -z "${docker_mode:-}" ]; then
+        if docker info >/dev/null 2>&1; then docker_mode=direct; else docker_mode=root; fi
+    fi
+    if [ "$docker_mode" = direct ]; then docker "$@"; else as_root docker "$@"; fi
+}
+
+# ---- Access settings -------------------------------------------------------
+
+# valid_ipv4 ADDRESS: a dotted-quad unicast IPv4 address without leading zeros.
+valid_ipv4() {
+    case "$1" in '' | *[!0-9.]* | .* | *. | *..*) return 1 ;; esac
+    saved_ifs=$IFS
+    IFS=.
+    # shellcheck disable=SC2086
+    set -- $1
+    IFS=$saved_ifs
+    [ "$#" -eq 4 ] || return 1
+    for octet in "$@"; do
+        case "$octet" in 0?*) return 1 ;; esac
+        [ "${#octet}" -le 3 ] && [ "$octet" -le 255 ] || return 1
+    done
+    # 0.0.0.0/8 is "this network"; 224 and above are multicast and reserved.
+    [ "$1" -ge 1 ] && [ "$1" -le 223 ]
+}
+
+is_loopback() {
+    case "$1" in 127.*) return 0 ;; *) return 1 ;; esac
+}
+
+# local_ipv4 ADDRESS: whether ADDRESS belongs to this host. The kernel lists
+# local addresses as "/32 host LOCAL" entries in /proc/net/fib_trie.
+local_ipv4() {
+    is_loopback "$1" && return 0
+    [ -r "${fib_trie:-/proc/net/fib_trie}" ] || return 1
+    awk -v ip="$1" '/\/32 host LOCAL/ { if (previous == ip) found = 1 } { previous = $NF } END { exit !found }' \
+        "${fib_trie:-/proc/net/fib_trie}"
+}
+
+# check_ip ADDRESS: print the address or explain why it cannot be used.
+check_ip() {
+    valid_ipv4 "$1" || {
+        printf 'Not a usable IPv4 address: %s\n' "$1" >&2
+        return 1
+    }
+    local_ipv4 "$1" || {
+        printf '%s is not an address of this host.\n' "$1" >&2
+        return 1
+    }
+    printf '%s\n' "$1"
+}
+
+valid_port() {
+    case "$1" in '' | *[!0-9]* | 0*) return 1 ;; esac
+    [ "${#1}" -le 5 ] && [ "$1" -le 65535 ]
+}
+
+# port_listening PORT: whether a TCP socket of this host listens on PORT.
+port_listening() {
+    set -- "$(printf '%04X' "$1")"
+    for table in ${tcp_tables:-/proc/net/tcp /proc/net/tcp6}; do
+        [ -r "$table" ] || continue
+        if awk -v port=":$1" '$4 == "0A" && substr($2, length($2) - 4) == port { found = 1 } END { exit !found }' "$table"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# random_port: a port from 10000-32767, outside the Linux ephemeral range,
+# on which nothing listens now.
+random_port() {
+    attempt=0
+    while [ "$attempt" -lt 100 ]; do
+        attempt=$((attempt + 1))
+        value=$(od -An -N2 -tu2 /dev/urandom | tr -d ' ')
+        candidate=$((10000 + value % 22768))
+        if ! port_listening "$candidate"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    fail 'No free port found in 10000-32767.'
+}
+
+# check_port PORT [CURRENT]: print PORT when it can be used; CURRENT is the
+# port the stack already publishes, which is in use by Veilpost itself.
+check_port() {
+    valid_port "$1" || {
+        printf 'Not a port from 1 to 65535: %s\n' "$1" >&2
+        return 1
+    }
+    if [ "$1" != "${2:-}" ] && port_listening "$1"; then
+        printf 'Port %s is already in use on this host.\n' "$1" >&2
+        return 1
+    fi
+    printf '%s\n' "$1"
+}
+
+# console_url IP PORT: the browser address; plain HTTP only on loopback.
+console_url() {
+    if is_loopback "$1"; then scheme=http default=80; else scheme=https default=443; fi
+    if [ "$2" = "$default" ]; then
+        printf '%s://%s\n' "$scheme" "$1"
+    else
+        printf '%s://%s:%s\n' "$scheme" "$1" "$2"
+    fi
+}
+
+# ---- Installation directory ------------------------------------------------
+
+env_get() {
+    sed -n "s/^$1=//p" "$env_file" | tail -n 1
+}
+
+# env_set KEY VALUE: replace one setting, keeping the file private.
+env_set() {
+    temporary=$(mktemp "$dir/.env.XXXXXX")
+    {
+        grep -v "^$1=" "$env_file" || :
+        printf '%s=%s\n' "$1" "$2"
+    } >"$temporary"
+    chmod 600 "$temporary"
+    mv -f "$temporary" "$env_file"
+}
+
+# write_env PROJECT IP PORT: the first settings of a new installation.
+write_env() {
+    temporary=$(mktemp "$dir/.env.XXXXXX")
+    printf '%s\n' \
+        '# Veilpost settings; change them with `veilpost set-ip` and `veilpost set-port`.' \
+        "COMPOSE_PROJECT_NAME=$1" \
+        "VPN_ACCESS_IP=$2" \
+        "VPN_ACCESS_PORT=$3" >"$temporary"
+    chmod 600 "$temporary"
+    mv -f "$temporary" "$env_file"
+}
+
+valid_project() {
+    case "$1" in '' | [!a-z0-9]* | *[!a-z0-9_-]*) return 1 ;; esac
+    [ "${#1}" -le 63 ]
+}
+
+# use_directory DIR: select an installation and read its settings.
+use_directory() {
+    dir=$1
+    env_file=$dir/.env
+    [ -f "$dir/compose.yaml" ] || fail "No Veilpost installation in $dir (compose.yaml is missing)."
+    [ -f "$env_file" ] || fail "No Veilpost settings in $dir (.env is missing)."
+    load_settings
+}
+
+load_settings() {
+    project=$(env_get COMPOSE_PROJECT_NAME)
+    valid_project "$project" || fail "Invalid COMPOSE_PROJECT_NAME in $env_file."
+    access_ip=$(env_get VPN_ACCESS_IP)
+    access_port=$(env_get VPN_ACCESS_PORT)
+    valid_ipv4 "$access_ip" || fail "Invalid VPN_ACCESS_IP in $env_file."
+    valid_port "$access_port" || fail "Invalid VPN_ACCESS_PORT in $env_file."
+    console=$(console_url "$access_ip" "$access_port")
+}
+
+compose() {
+    run_docker compose --project-directory "$dir" --env-file "$env_file" -f "$dir/compose.yaml" -p "$project" "$@"
+}
+
+backend() {
+    compose exec -T backend /usr/local/bin/veilpost-api "$@"
+}
+
+# ---- Console checks ---------------------------------------------------------
+
+ca_file() { printf '%s/proxy-ca.crt\n' "$dir"; }
+
+# fetch_ca: copy the public root certificate of Caddy's internal CA.
+fetch_ca() {
+    temporary=$(mktemp "$dir/.proxy-ca.XXXXXX")
+    if compose exec -T proxy cat /data/caddy/pki/authorities/local/root.crt >"$temporary" 2>/dev/null &&
+        openssl x509 -noout -in "$temporary" >/dev/null 2>&1; then
+        chmod 644 "$temporary"
+        mv -f "$temporary" "$(ca_file)"
+        return 0
+    fi
+    rm -f "$temporary"
+    return 1
+}
+
+# console_get PATH: GET a console path through the proxy, as a browser would.
+console_get() {
+    set -- "$1" --noproxy '*' --silent --show-error --fail --max-time 5
+    if ! is_loopback "$access_ip"; then
+        [ -f "$(ca_file)" ] || fetch_ca || return 1
+        set -- "$@" --cacert "$(ca_file)"
+    fi
+    path=$1
+    shift
+    curl "$@" "$console$path"
+}
+
+# wait_console: wait until the console answers through the proxy, which
+# happens once the backend has pushed the proxy configuration.
+wait_console() {
+    attempt=0
+    while [ "$attempt" -lt 90 ]; do
+        attempt=$((attempt + 1))
+        case "$(console_get /api/ready 2>/dev/null || :)" in
+        *'"ready"'*) return 0 ;;
+        esac
+        # A new CA replaces an old copy, for example after reinstalling.
+        is_loopback "$access_ip" || fetch_ca || :
+        sleep 2
+    done
+    fail "The console did not answer at $console; check \`veilpost status\` and \`veilpost logs\`."
+}
+
+setup_required() {
+    body=$(console_get /api/auth/session 2>/dev/null) || return 0
+    case "$body" in *'"setupRequired":true'*) return 0 ;; *) return 1 ;; esac
+}
+
+# ---- First-run setup --------------------------------------------------------
+
+json_field() {
+    printf '%s\n' "$2" | sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p"
+}
+
+# rfc3339_epoch TIME: seconds since 1970 for a UTC RFC 3339 time.
+rfc3339_epoch() {
+    printf '%s\n' "$1" | awk -F'[-T:.Z]' 'NF >= 6 {
+        y = $1 + 0; m = $2 + 0; d = $3 + 0
+        if (m <= 2) y--
+        era = int(y / 400); yoe = y - era * 400
+        doy = int((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1
+        doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+        printf "%d\n", (era * 146097 + doe - 719468) * 86400 + $4 * 3600 + $5 * 60 + $6
+        ok = 1
+    } END { exit !ok }'
+}
+
+clock_of() {
+    set -- "${1#*T}"
+    printf '%s UTC\n' "${1%%[.Z]*}"
+}
+
+# issue_token: one short `setup-token --json` run inside the backend. A
+# long-running --wait inside `docker compose exec` would outlive Ctrl+C.
+issue_token() {
+    output=$(backend setup-token --json) || fail 'The backend did not issue a setup token.'
+    line=$(printf '%s\n' "$output" | sed '/^[[:space:]]*$/d')
+    case "$line" in *'
+'*) fail 'Unexpected setup-token output.' ;; esac
+    event=$(json_field event "$line")
+    case "$event" in
+    complete) return 0 ;;
+    token) ;;
+    *) fail 'Unexpected setup-token output.' ;;
+    esac
+    link=$(json_field url "$line")
+    expires=$(json_field expiresAt "$line")
+    expiry=$(rfc3339_epoch "$expires") || fail 'Unexpected setup-token output.'
+    case "$link" in "$console/setup#token="?*) ;; *) fail 'Unexpected setup-token output.' ;; esac
+}
+
+stop_waiting() {
+    printf '\nStopped waiting. The last link stays valid until %s; run `veilpost setup-token` for a new one.\n' "$(clock_of "$expires")"
+    exit 130
+}
+
+# wait_for_setup: print setup links until an administrator exists, renewing
+# expired ones. Returns 1 when an administrator already existed.
+wait_for_setup() {
+    issue_token
+    [ "$event" = token ] || return 1
+    printf '\nCreate the first administrator with this single-use link (valid until %s):\n  %s\n' "$(clock_of "$expires")" "$link"
+    printf 'Waiting for the administrator; a new link is printed when this one expires. Press Ctrl+C to stop.\n'
+    trap stop_waiting INT TERM
+    while :; do
+        sleep "${setup_poll:-2}"
+        setup_required || break
+        [ "$(date -u +%s)" -ge "$expiry" ] || continue
+        issue_token
+        [ "$event" = token ] || break
+        printf '\nThe previous link expired. New link (valid until %s):\n  %s\n' "$(clock_of "$expires")" "$link"
+    done
+    trap - INT TERM
+    printf '\nThe administrator was created, and setup links are no longer valid.\nNext steps:\n'
+    printf '  1. Sign in at %s/login.\n  2. Turn on two-step verification under Account security.\n' "$console"
+    if ! is_loopback "$access_ip"; then
+        printf '  3. The browser warns about the certificate of the internal CA; compare it with `veilpost ca-fingerprint`.\n'
+    fi
+    return 0
+}
+
+# ---- Administrator commands -------------------------------------------------
+
+check_username() {
+    case "$1" in '' | [!A-Za-z0-9]* | *[!A-Za-z0-9_.-]*) fail 'Usernames are 3-64 ASCII letters, digits, dots, underscores or hyphens.' ;; esac
+    [ "${#1}" -ge 3 ] && [ "${#1}" -le 64 ] || fail 'Usernames are 3-64 characters long.'
+}
+
+ask_username() {
+    username=${1:-}
+    if [ -z "$username" ]; then
+        [ -t 0 ] || fail 'Give the username as an argument.'
+        printf 'Username: '
+        IFS= read -r username || fail 'No username entered.'
+    fi
+    check_username "$username"
+}
+
+restore_terminal() {
+    if [ -n "${terminal_state:-}" ]; then stty "$terminal_state" || :; fi
+}
+
+# read_password: from the terminal without echo (asked twice), or as one line
+# of standard input. Passwords never appear in arguments or the environment.
+read_password() {
+    if [ -t 0 ]; then
+        terminal_state=$(stty -g)
+        trap restore_terminal EXIT
+        trap 'exit 130' INT
+        stty -echo
+        printf 'Password (at least 12 characters): '
+        IFS= read -r password || fail 'No password entered.'
+        printf '\nRepeat the password: '
+        IFS= read -r confirmation || fail 'The password was not repeated.'
+        restore_terminal
+        terminal_state=''
+        printf '\n'
+        [ "$password" = "$confirmation" ] || fail 'The passwords do not match.'
+        unset confirmation
+    else
+        IFS= read -r password || fail 'Pass the password as one line on standard input.'
+    fi
+    [ -n "$password" ] || fail 'The password is empty.'
+}
+
+admin_with_password() {
+    action=$1
+    ask_username "${2:-}"
+    read_password
+    # printf is a shell builtin, so the password never reaches a process list.
+    if printf '%s\n' "$password" | backend "$action" --username "$username" --password-stdin; then
+        unset password
+        return 0
+    fi
+    unset password
+    fail "$action did not complete; the backend reported the reason above."
+}
+
+# ---- Commands --------------------------------------------------------------
+
+start_stack() {
+    compose config --quiet
+    compose pull --quiet --policy missing
+    compose up -d --wait --wait-timeout 180
+    wait_console
+    printf 'Veilpost console: %s\n' "$console"
+}
+
+# apply_access KEY VALUE: rewrite one access setting and recreate the stack,
+# because only Compose can change the published port.
+apply_access() {
+    env_set "$1" "$2"
+    load_settings
+    compose up -d --wait --wait-timeout 180
+    rm -f "$(ca_file)"
+    wait_console
+    printf 'The console now answers only at %s.\n' "$console"
+    if ! is_loopback "$access_ip"; then
+        printf 'It uses HTTPS with the internal CA; check the browser warning with `veilpost ca-fingerprint`.\n'
+    fi
+}
+
+ca_fingerprint() {
+    if is_loopback "$access_ip"; then
+        printf 'The console uses plain HTTP on %s; the internal CA is used only for other addresses.\n' "$access_ip"
+        return 0
+    fi
+    fetch_ca || fail 'The internal CA is not available yet; check `veilpost status`.'
+    printf 'Root certificate of the internal CA (%s):\n' "$(ca_file)"
+    openssl x509 -noout -subject -fingerprint -sha256 -in "$(ca_file)"
+}
+
+status() {
+    compose ps
+    if case "$(console_get /api/ready 2>/dev/null || :)" in *'"ready"'*) true ;; *) false ;; esac then
+        printf 'Console: %s (ready)\n' "$console"
+    else
+        printf 'Console: %s (not answering)\n' "$console"
+        return 1
+    fi
+    if setup_required; then
+        printf 'No administrator exists yet: run `veilpost setup-token` or `veilpost admin-create`.\n'
+    fi
+}
+
+valid_version() {
+    case "$1" in v[0-9]*.[0-9]*.[0-9]*) ;; *) return 1 ;; esac
+    case "$1" in *[!0-9A-Za-z.-]* | *..*) return 1 ;; esac
+}
+
+sha256_of() {
+    set -- "$(openssl dgst -sha256 -r "$1")"
+    printf '%s\n' "${1%% *}"
+}
+
+# upgrade VERSION: install the deployment files of another release and
+# restart the stack on its images. Data volumes and .env are kept.
+upgrade() {
+    valid_version "$1" || fail 'Give the release version, for example v0.2.0.'
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    base="https://github.com/$release_repository/releases/download/$1"
+    bundle="veilpost-$1-deploy.tar.gz"
+    printf 'Downloading %s...\n' "$bundle"
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$work/$bundle" "$base/$bundle" || fail "Cannot download $base/$bundle."
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$work/SHA256SUMS" "$base/SHA256SUMS" || fail "Cannot download $base/SHA256SUMS."
+    expected=$(awk -v name="$bundle" '$2 == name { print $1 }' "$work/SHA256SUMS")
+    [ -n "$expected" ] && [ "$(sha256_of "$work/$bundle")" = "$expected" ] || fail 'The downloaded bundle does not match SHA256SUMS.'
+    mkdir "$work/bundle"
+    tar -xzf "$work/$bundle" -C "$work/bundle"
+    for file in compose.yaml veilpost; do
+        [ -f "$work/bundle/$file" ] && [ ! -L "$work/bundle/$file" ] || fail "The bundle has no $file."
+    done
+    run_docker compose --project-directory "$dir" --env-file "$env_file" -f "$work/bundle/compose.yaml" -p "$project" config --quiet ||
+        fail 'The new compose.yaml does not accept the current settings.'
+    install_files "$work/bundle"
+    start_stack
+}
+
+# install_files SOURCE: copy the deployment files into the installation.
+install_files() {
+    for file in compose.yaml veilpost; do
+        cp "$1/$file" "$dir/.$file.new"
+    done
+    chmod 644 "$dir/.compose.yaml.new"
+    chmod 755 "$dir/.veilpost.new"
+    mv -f "$dir/.compose.yaml.new" "$dir/compose.yaml"
+    mv -f "$dir/.veilpost.new" "$dir/veilpost"
+}
+
+usage() {
+    cat <<'EOF'
+Usage: veilpost COMMAND [ARGUMENTS]
+
+  status                    Show the containers and whether the console answers
+  logs [-f] [backend|proxy] Show recent logs
+  start | stop | restart    Start, stop, or restart the stack
+  setup-token               Print a setup link until the first administrator exists
+  admin-create [USERNAME]   Create an administrator (password from the terminal or stdin)
+  admin-reset-password USERNAME    Replace a forgotten password; revokes sessions
+  admin-reset-two-factor USERNAME  Remove lost two-step verification; revokes sessions
+  set-ip IP                 Serve the console on another IP address of this host
+  set-port PORT|random      Serve the console on another port
+  ca-fingerprint            Show the internal CA used for HTTPS on a non-loopback IP
+  upgrade VERSION           Install another release, for example v0.2.0
+  version                   Show the installed release
+EOF
+}
+
+main() {
+    command=${1:-help}
+    [ "$#" -eq 0 ] || shift
+    case "$command" in
+    help | -h | --help)
+        usage
+        return
+        ;;
+    version | --version)
+        printf 'veilpost %s\n' "${release_version:-unreleased}"
+        return
+        ;;
+    esac
+    case "$0" in */*) script_parent=${0%/*} ;; *) script_parent=. ;; esac
+    use_directory "$(CDPATH='' cd -- "$script_parent" && pwd -P)"
+    # The installation's .env is the only source of these settings.
+    unset VPN_ACCESS_IP VPN_ACCESS_PORT COMPOSE_PROJECT_NAME
+    case "$command" in
+    status) status ;;
+    logs)
+        follow=''
+        if [ "${1:-}" = -f ]; then
+            follow=--follow
+            shift
+        fi
+        case "${1:-}" in '' | backend | proxy) ;; *) fail 'logs takes -f and backend or proxy.' ;; esac
+        compose logs --tail 100 $follow ${1:-}
+        ;;
+    start) start_stack ;;
+    stop) compose stop ;;
+    restart)
+        compose restart
+        wait_console
+        ;;
+    setup-token)
+        wait_console
+        wait_for_setup || printf 'Setup is complete: an administrator account already exists.\n'
+        ;;
+    admin-create) admin_with_password admin-create "${1:-}" ;;
+    admin-reset-password)
+        [ -n "${1:-}" ] || fail 'Give the username.'
+        admin_with_password admin-reset-password "$1"
+        ;;
+    admin-reset-two-factor)
+        [ -n "${1:-}" ] || fail 'Give the username.'
+        check_username "$1"
+        backend admin-reset-two-factor --username "$1" || fail 'Two-step verification was not removed; the backend reported the reason above.'
+        ;;
+    set-ip)
+        [ "$#" -eq 1 ] || fail 'Give one IP address of this host.'
+        ip=$(check_ip "$1") || exit 1
+        apply_access VPN_ACCESS_IP "$ip"
+        ;;
+    set-port)
+        [ "$#" -eq 1 ] || fail 'Give a port, or random.'
+        if [ "$1" = random ]; then port=$(random_port); else port=$(check_port "$1" "$access_port") || exit 1; fi
+        apply_access VPN_ACCESS_PORT "$port"
+        ;;
+    ca-fingerprint) ca_fingerprint ;;
+    upgrade)
+        [ "$#" -eq 1 ] || fail 'Give the release version, for example v0.2.0.'
+        upgrade "$1"
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+    esac
+}
+
+# install.sh and the script tests load the functions with VEILPOST_LIB=1.
+[ "${VEILPOST_LIB:-}" = 1 ] || main "$@"

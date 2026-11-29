@@ -6,7 +6,7 @@ A Vue 3 + TypeScript + Rsbuild console that provides real backend sign-in, two-s
 
 ## Docker development
 
-Run `make start` from the repository root. The frontend runs in a Compose container, source is bind-mounted for HMR, and `/api` is forwarded to the Go service through `backend:8080`. On first use, `make start` prints a single-use setup link; the setup page (`/setup`) creates the first administrator and signs it in. It reads the token from the link's URL fragment, removes it from the address bar at once, and keeps it only in page memory; without a link, it asks for the token printed by `make setup-token`. `make admin-create` creates an administrator in the terminal instead. There is no demo account.
+Run `make start` from the repository root. The frontend runs in a Compose container, source is bind-mounted for HMR, and `/api` is forwarded to the Go service through `backend:8080`. On first use, `make start` prints a single-use setup link; the setup page (`/setup`) creates the first administrator and signs it in. It reads the token from the link's URL fragment, removes it from the address bar at once, and keeps it only in page memory; without a link, it asks for the token printed by `make setup-token` (`veilpost setup-token` in a production installation, which the production build names). `make admin-create` creates an administrator in the terminal instead. There is no demo account.
 
 The default entry point is <http://127.0.0.1:3000>. `make status` shows the actual port; `OPEN_BROWSER=false make start` turns off opening the browser on the host automatically. The container itself never tries to start a browser.
 
@@ -99,4 +99,4 @@ tests/e2e/        Real-backend browser tests
 tests/dev/        Development option and language pack checks
 ```
 
-The development server has lazy compilation turned off and compiles all route chunks at startup, so that chunk requests on first visit do not fall through to the History fallback page. Deploying the `dist/frontend/` static assets requires a History fallback and a `/api` reverse proxy. `bun run preview` does not use the development backend address; it is only for previewing the static build. See [Development and releases](../../docs/releasing.md) for release steps.
+The development server has lazy compilation turned off and compiles all route chunks at startup, so that chunk requests on first visit do not fall through to the History fallback page. The production build is served by the proxy image of the release (`docker/proxy/Dockerfile`), with a History fallback and `/api` proxied to the backend. `bun run preview` does not use the development backend address; it is only for previewing the static build. See [Development and releases](../../docs/releasing.md) for release steps.

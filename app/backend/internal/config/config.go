@@ -18,13 +18,19 @@ type Config struct {
 	ShutdownTimeout time.Duration
 	DataDir         string
 	Development     bool
-	// PublicOrigin is the only Origin accepted for write requests. It comes
-	// from VPN_ACCESS_IP and VPN_ACCESS_PORT, or from the older
-	// VPN_PUBLIC_ORIGIN; empty accepts any same-origin request.
+	// AccessIP and AccessPort are the console address (VPN_ACCESS_IP and
+	// VPN_ACCESS_PORT); both are zero when no access address is set.
+	AccessIP   netip.Addr
+	AccessPort int
+	// PublicOrigin is the only Origin accepted for write requests, derived
+	// from the access address; empty accepts any same-origin request.
 	PublicOrigin string
 	// AccessHost is the only Host header served when the access address is
 	// set (host:port, IPv6 in brackets); empty serves any host.
 	AccessHost string
+	// ProxyAdmin is the admin API of the managed Caddy proxy
+	// (VPN_PROXY_ADMIN, http://host:port); empty manages no proxy.
+	ProxyAdmin string
 	// TrustedProxies lists the reverse proxies whose X-Forwarded-For header
 	// identifies the client for rate limiting. Empty trusts no forwarded header.
 	TrustedProxies []string
@@ -53,15 +59,22 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		return Config{}, fmt.Errorf("VPN_DATA_DIR must not be empty")
 	}
-	cfg.PublicOrigin = strings.TrimRight(value("VPN_PUBLIC_ORIGIN", ""), "/")
-	if cfg.PublicOrigin != "" {
-		origin, err := url.Parse(cfg.PublicOrigin)
-		if err != nil || origin.Host == "" || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" || (!cfg.Development && origin.Scheme != "https") || (origin.Scheme != "http" && origin.Scheme != "https") {
-			return Config{}, fmt.Errorf("VPN_PUBLIC_ORIGIN must be an origin (HTTPS in production)")
-		}
+	// A retired setting stops the service rather than being ignored.
+	if value("VPN_PUBLIC_ORIGIN", "") != "" {
+		return Config{}, fmt.Errorf("VPN_PUBLIC_ORIGIN is no longer supported; set VPN_ACCESS_IP and VPN_ACCESS_PORT")
 	}
 	if err := loadAccess(&cfg, value("VPN_ACCESS_IP", ""), value("VPN_ACCESS_PORT", "")); err != nil {
 		return Config{}, err
+	}
+	cfg.ProxyAdmin = value("VPN_PROXY_ADMIN", "")
+	if cfg.ProxyAdmin != "" {
+		admin, err := url.Parse(cfg.ProxyAdmin)
+		if err != nil || admin.Scheme != "http" || admin.Hostname() == "" || admin.Port() == "" || admin.User != nil || admin.Path != "" || admin.RawQuery != "" || admin.Fragment != "" {
+			return Config{}, fmt.Errorf("VPN_PROXY_ADMIN must be http://host:port")
+		}
+		if cfg.AccessHost == "" {
+			return Config{}, fmt.Errorf("VPN_PROXY_ADMIN requires VPN_ACCESS_IP and VPN_ACCESS_PORT")
+		}
 	}
 	for _, entry := range strings.Split(value("VPN_TRUSTED_PROXIES", ""), ",") {
 		entry = strings.TrimSpace(entry)
@@ -103,9 +116,6 @@ func loadAccess(cfg *Config, ip, port string) error {
 	if ip == "" && port == "" {
 		return nil
 	}
-	if cfg.PublicOrigin != "" {
-		return fmt.Errorf("set either VPN_ACCESS_IP and VPN_ACCESS_PORT or VPN_PUBLIC_ORIGIN, not both")
-	}
 	address, err := netip.ParseAddr(ip)
 	if err != nil || address.Zone() != "" || address.IsUnspecified() || address.IsMulticast() {
 		return fmt.Errorf("VPN_ACCESS_IP must be a single IP address of this host")
@@ -115,6 +125,7 @@ func loadAccess(cfg *Config, ip, port string) error {
 		return fmt.Errorf("VPN_ACCESS_PORT must be a port between 1 and 65535")
 	}
 	address = address.Unmap()
+	cfg.AccessIP, cfg.AccessPort = address, number
 	scheme := "https"
 	if address.IsLoopback() || cfg.Development {
 		scheme = "http"

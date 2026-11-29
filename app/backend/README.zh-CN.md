@@ -17,9 +17,9 @@ Go 1.27.4 + Gin 1.12.0，使用纯 Go SQLite 驱动，支持无 CGO 构建。认
 sudo。密码通过标准输入交给后端，保存到 Git 忽略的 `.runtime/admin-credentials/` 文本文件，目录权限 `700`、文件权限 `600`
 ；终端只输出文件位置。请在保存到密码管理器后删除明文文件。每次生成均使用独立文件，不覆盖已有凭据；创建失败或结果不明时保留文件，不自动重试或重置已有账号。
 
-原生部署使用 `VPN_API_BIN=/path/veilpost-api VPN_DATA_DIR=/path/data GENERATE_PASSWORD=1 sh scripts/admin-create.sh`，
-`VPN_DATA_DIR` 必须与运行中的服务一致。可用 `VPN_CREDENTIALS_DIR` 指定密码文件目录。生产发布包附带独立的 `admin-create.sh`
-，可直接运行。
+原生开发使用 `VPN_API_BIN=/path/veilpost-api VPN_DATA_DIR=/path/data GENERATE_PASSWORD=1 sh scripts/admin-create.sh`，
+`VPN_DATA_DIR` 必须与运行中的服务一致。可用 `VPN_CREDENTIALS_DIR` 指定密码文件目录。生产安装在其 Compose 栈中运行后端，
+并用 `veilpost admin-create` 创建管理员。[安装与运维 Veilpost](../../docs/install.zh-CN.md)
 
 在 Linux 上，在 `app/backend/` 中运行 `make dev-start` 可构建后端并在后台启动。`make dev-status` 显示实际回环端口，`make dev-logs` 查看最近的日志，`make dev-restart` 和 `make dev-stop` 分别重启和停止后端。Go 启动器与仓库根目录的 `make native-*` 共用进程记录和 `.runtime/backend-data` 数据目录。前端开发启动器会自动识别运行中的后端。
 
@@ -29,7 +29,7 @@ sudo。密码通过标准输入交给后端，保存到 Git 忽略的 `.runtime/
 VPN_ENV=development VPN_DATA_DIR=../../.runtime/backend-data make run
 ```
 
-`veilpost-api setup-token` 在尚无账号时签发首次初始化令牌，并打印初始化链接（`<origin>/setup#token=…`），链接按 `VPN_ACCESS_IP` 与 `VPN_ACCESS_PORT` 或 `VPN_PUBLIC_ORIGIN` 生成。令牌为 256 位，只能使用一次，15 分钟内有效，只保存 SHA-256 哈希。`--wait` 会一直运行到管理员创建成功，当前链接过期时打印新链接；`--json` 每行输出一个 JSON 事件。初始化页面通过 `POST /api/auth/setup` 创建管理员，按客户端地址限流为每 5 分钟 30 次。无论通过初始化页面还是 `admin-create` 创建任何账号，所有初始化令牌都会失效。
+`veilpost-api setup-token` 在尚无账号时签发首次初始化令牌，并打印初始化链接（`<origin>/setup#token=…`），链接按 `VPN_ACCESS_IP` 与 `VPN_ACCESS_PORT` 生成。令牌为 256 位，只能使用一次，15 分钟内有效，只保存 SHA-256 哈希。`--wait` 会一直运行到管理员创建成功，当前链接过期时打印新链接；`--json` 每行输出一个 JSON 事件。初始化页面通过 `POST /api/auth/setup` 创建管理员，按客户端地址限流为每 5 分钟 30 次。无论通过初始化页面还是 `admin-create` 创建任何账号，所有初始化令牌都会失效。
 
 原生创建账号时，通过标准输入把密码交给 `bin/veilpost-api admin-create --username <账号> --password-stdin`
 ；不要把密码写进命令行、环境变量或仓库文件。该命令仅能由有权访问数据目录的本机用户执行，不存在公开注册接口。
@@ -104,16 +104,27 @@ VPN_ENV=development VPN_DATA_DIR=../../.runtime/backend-data make run
 | `VPN_ENV`              | `production`     | `development` 才允许本机 HTTP Cookie                        |
 | `VPN_DATA_DIR`         | `data`           | SQLite 与密钥目录；Compose 使用 `/data` 命名卷              |
 | `VPN_HTTP_ADDR`        | `127.0.0.1:8080` | 监听地址，端口 0 由系统分配                                 |
-| `VPN_PUBLIC_ORIGIN`    | 空               | 可设置精确外部 Origin；生产必须是 HTTPS                     |
 | `VPN_ACCESS_IP`        | 空               | 控制台 IP；与 `VPN_ACCESS_PORT` 一起决定 API 唯一响应的地址 |
 | `VPN_ACCESS_PORT`      | 空               | 控制台端口，设置 `VPN_ACCESS_IP` 时必填                     |
+| `VPN_PROXY_ADMIN`      | 空               | 受管 Caddy 代理的管理 API，`http://host:port`               |
 | `VPN_TRUSTED_PROXIES`  | 空               | 逗号分隔的反向代理 IP 或 CIDR，用于识别客户端               |
 | `VPN_LOG_LEVEL`        | `info`           | slog 级别                                                   |
 | `VPN_SHUTDOWN_TIMEOUT` | `10s`            | 优雅关闭期限                                                |
 
-`VPN_ACCESS_IP` 与 `VPN_ACCESS_PORT` 取代 `VPN_PUBLIC_ORIGIN`，两者同时设置会报错。在回环地址上或 `VPN_ENV=development` 时，接受的 Origin 为 `http://IP:PORT`，否则为 `https://IP:PORT`（省略协议的默认端口）。`Host` 不是该地址的请求返回 `421 MISDIRECTED_REQUEST`，`/api/health` 和 `/api/ready` 除外。生产模式只接受来自回环地址 Origin 的明文 HTTP 写请求。
+已停用的 `VPN_PUBLIC_ORIGIN` 一经设置，服务即拒绝启动；请改用 `VPN_ACCESS_IP` 与 `VPN_ACCESS_PORT`。在回环地址上或 `VPN_ENV=development` 时，接受的 Origin 为 `http://IP:PORT`，否则为 `https://IP:PORT`（省略协议的默认端口）。`Host` 不是该地址的请求返回 `421 MISDIRECTED_REQUEST`，`/api/health` 和 `/api/ready` 除外。生产模式只接受来自回环地址 Origin 的明文 HTTP 写请求。
 
 原生开发启动器使用 `--listen-file /绝对路径/listen.json` 获取真实 IP、端口及 PID；Compose 使用服务名与固定内部端口，宿主机映射端口仍动态分配。
+
+### 受管代理
+
+设置 `VPN_PROXY_ADMIN`（需同时设置访问地址）后，后端负责生产栈中 Caddy 代理的配置（`internal/proxy`）。启动时通过管理 API 加载完整配置，之后每 10 秒（首次加载成功前每秒）把 Caddy 正在运行的配置与之比较，不一致时重新加载，例如 Caddy 重启后只剩引导配置时。该配置：
+
+- 在容器端口 8443 上只为访问 IP 提供控制台，对其他主机名返回 `421`；后端会再次检查 `Host` 和 `Origin`；
+- 回环 IP 使用明文 HTTP；其他 IP 使用 HTTPS，证书由 Caddy 内部 CA 为该 IP 签发，根证书留在代理的数据卷中，不会安装到任何信任库；
+- 把 `/api/*` 连同浏览器的 `Host` 代理到 `backend:8080`，并从镜像提供前端：带 History fallback、`/static/` 文件不可变缓存和安全响应头（`Content-Security-Policy`、`X-Frame-Options: DENY`、`X-Content-Type-Options`、`Referrer-Policy: no-referrer`、跨源与权限策略；不发送 `Server` 头）；
+- 让管理 API 只监听内部地址并检查 Host 与 Origin，并关闭配置持久化，不向代理的数据卷写入配置。
+
+错误按不同问题各记录一次，只含状态码，从不包含配置内容。在生产栈中，后端只在内部网络上监听，`VPN_TRUSTED_PROXIES` 指向代理的固定地址。[安装与运维 Veilpost](../../docs/install.zh-CN.md)
 
 ## 接口与验证
 
@@ -132,7 +143,7 @@ make build
 v2→v3、安装 / 卸载 /
 配置接口与权限、配置校验、敏感项加密且不回显，以及日志边界；证书部分覆盖凭据加密与不回显、密文与记录绑定、密码确认、删除限制、域名 /
 ACME 目录 / 邮箱 / EAB 校验、退避与续期时间，并用进程内的 Let's Encrypt Pebble 测试 CA 与进程内 DNS
-服务器完成真实的签发、续期（新私钥、复用账户）、EAB 注册、错误分类和后台任务取消，不访问公网，不调用真实服务商。测试数据库使用临时目录，不接触开发数据卷。
+服务器完成真实的签发、续期（新私钥、复用账户）、EAB 注册、错误分类和后台任务取消，不访问公网，不调用真实服务商。代理测试检查为回环地址和网络地址生成的 Caddy 配置，并对进程内模拟的管理 API 进行同步（启动时加载、重启后的配置偏离、重试与错误报告）。测试数据库使用临时目录，不接触开发数据卷。
 
 ACME 客户端为 `github.com/go-acme/lego/v4`，只导入 Cloudflare、阿里云 DNS、腾讯云 DNSPod 与 AWS Route 53 四个 DNS
 子包；Pebble（`github.com/letsencrypt/pebble/v2`）只用于测试，不进入构建产物。Go 模块路径为

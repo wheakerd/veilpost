@@ -6,7 +6,12 @@ import ArrowRight from '~icons/lucide/arrow-right'
 import LockKeyhole from '~icons/lucide/lock-keyhole'
 import UserRound from '~icons/lucide/user-round'
 import PasswordField from '@/components/PasswordField.vue'
-import { authApi, AuthApiError, authErrorMessage } from '@/api/auth'
+import {
+    authApi,
+    AuthApiError,
+    authErrorMessage,
+    setupCommand,
+} from '@/api/auth'
 import { useAuthStore } from '@/stores/auth'
 import { safeReturnPath } from '@/router/returnPath'
 import AuthFeedback from '@/components/AuthFeedback.vue'
@@ -112,7 +117,9 @@ async function submit() {
             class="form-notice setup-required"
             role="status"
         >
-            <template #command><code>make setup-token</code></template>
+            <template #command
+                ><code>{{ setupCommand }}</code></template
+            >
         </I18nT>
         <ElButton
             v-if="auth.setupRequired"

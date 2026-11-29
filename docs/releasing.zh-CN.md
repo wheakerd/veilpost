@@ -12,40 +12,15 @@
 
 前端源码挂载到容器并支持 HMR；后端修改后运行 `make restart` 重新构建。`docker/soft-router/` 中的 VPN 部署参考配置不参与此编排。
 
-## 在 Linux 宿主机安装
+## 生产安装
 
-选择与宿主机架构（`amd64` 或 `arm64`）匹配的发布包，解压前用 `SHA256SUMS` 校验已下载的归档。
+发布版以 Docker Compose 栈的形式安装，由后端和 Caddy 代理组成，并附带安装脚本和 `veilpost` 管理命令；不再提供在宿主机服务管理器下运行的二进制部署。[安装与运维 Veilpost](install.zh-CN.md)
 
-1. 通过宿主机的服务管理器，以专用账号运行 `veilpost-api`。数据放在 `/var/lib/veilpost` 等持久化目录。[后端配置](../app/backend/README.zh-CN.md#配置)
-2. 通过 HTTPS 提供前端静态资源并配置 History fallback。把 `/api/` 代理到后端，按部署环境设置 `VPN_PUBLIC_ORIGIN`（或 `VPN_ACCESS_IP` 与 `VPN_ACCESS_PORT`）和 `VPN_TRUSTED_PROXIES`，代理读取超时需大于长轮询的 25 秒。
-3. 在各节点宿主机直接运行 `veilpost-agent`。启用 Docker Engine 安装时，登记该节点的签名 APT 软件源。[节点代理配置](../app/agent/README.zh-CN.md)
+在各节点宿主机直接运行 `veilpost-agent`。启用 Docker Engine 安装时，登记该节点的签名 APT 软件源。[节点代理配置](../app/agent/README.zh-CN.md)
 
-## 生产环境创建管理员
+## 开发用管理员脚本
 
-要在浏览器中创建首个管理员，使用后端服务的环境变量和运行用户执行初始化命令。它会打印一次性初始化链接并等待，每 15 分钟更换一次链接，直到管理员创建成功：
-
-```bash
-VPN_DATA_DIR=/var/lib/veilpost VPN_PUBLIC_ORIGIN=https://console.example ./veilpost-api setup-token --wait
-```
-
-未设置 `VPN_PUBLIC_ORIGIN`（或 `VPN_ACCESS_IP` 与 `VPN_ACCESS_PORT`）时，命令把链接打印为路径，需在控制台地址上打开。按 Ctrl+C 停止等待；最后一个链接在过期前仍然有效。
-
-如需改在终端中创建管理员，使用 `admin-create.sh`：Linux 后端发布包附带该脚本，与 `veilpost-api` 放在同一目录即可执行。使用后端服务的数据目录和运行用户：
-
-```bash
-VPN_DATA_DIR=/var/lib/veilpost GENERATE_PASSWORD=1 USERNAME=admin sh ./admin-create.sh
-```
-
-如后端二进制放在其他位置，加上 `VPN_API_BIN=/path/veilpost-api`。脚本不需要 Python、Node、Go SDK、Docker 或 Make（原生二进制模式）；默认凭据保存在脚本目录的 `.runtime/admin-credentials/`，也可用 `VPN_CREDENTIALS_DIR` 指定可写的私有目录。账号创建不会重置已有密码。
-
-忘记密码或丢失验证器及全部恢复码时，用同一脚本执行本地恢复，两者都会撤销该账号的全部会话：
-
-```bash
-VPN_DATA_DIR=/var/lib/veilpost ADMIN_ACTION=reset-password GENERATE_PASSWORD=1 USERNAME=admin sh ./admin-create.sh
-VPN_DATA_DIR=/var/lib/veilpost ADMIN_ACTION=reset-two-factor USERNAME=admin sh ./admin-create.sh
-```
-
-后端部署在反向代理后面时，设置 `VPN_TRUSTED_PROXIES` 为代理地址（IP 或 CIDR），登录限流才能按真实客户端生效。
+`make admin-create`、`make admin-reset-password` 和 `make admin-reset-two-factor` 对开发栈运行 `scripts/admin-create.sh`。原生开发时，用 `VPN_API_BIN=/path/veilpost-api VPN_DATA_DIR=/path/data` 指向后端二进制和数据目录。脚本不需要 Python、Node、Go SDK 或 Make；生成的凭据保存在 `.runtime/admin-credentials/`，也可用 `VPN_CREDENTIALS_DIR` 指定可写的私有目录。账号创建不会重置已有密码。生产安装改用 `veilpost admin-create`。
 
 随机密码由系统 [OpenSSL rand](https://docs.openssl.org/master/man1/openssl-rand/) 生成，读取 32 个随机字节，输出 64 位十六进制字符。凭据文件权限为 `600`、目录为 `700`，明文不输出到终端；请保存到密码管理器后删除该文件。
 
@@ -68,40 +43,37 @@ make release VERSION=v0.1.0
 
 支持 `vMAJOR.MINOR.PATCH` 和带预发布标识的版本，例如 `v0.1.0-rc.1`；不接受前导零、路径、空白或构建元数据 `+...`。
 
+`make release` 需要带 Buildx 的 Docker，以及能导出多平台镜像的镜像存储（containerd 镜像存储，或 `docker-container` 构建器）。
+
 ```text
 dist/releases/v0.1.0/
-  veilpost-v0.1.0-frontend.tar.gz
-  veilpost-v0.1.0-linux-amd64.tar.gz
-  veilpost-v0.1.0-linux-arm64.tar.gz
+  veilpost-v0.1.0-install.sh
+  veilpost-v0.1.0-deploy.tar.gz
   veilpost-v0.1.0-agent-linux-amd64.tar.gz
   veilpost-v0.1.0-agent-linux-arm64.tar.gz
   manifest.json
   SHA256SUMS
+dist/images/v0.1.0/
+  veilpost-backend.oci.tar
+  veilpost-proxy.oci.tar
 ```
 
-- 前端包仅包含生产构建的 `frontend/` 静态目录，不包含源码目录或 node_modules。
-- 两个后端包包含无 CGO 依赖的 Linux `veilpost-api`、独立管理员初始化脚本 `admin-create.sh`、非敏感配置示例和本说明。Go 使用 `-trimpath`，并通过链接参数写入版本、提交号；运行 `./veilpost-api --version` 查看。
+- `veilpost-backend` 和 `veilpost-proxy` 分别由 `docker/backend/Dockerfile` 和 `docker/proxy/Dockerfile` 为 `linux/amd64` 与 `linux/arm64` 构建，各自输出为含一个多架构索引的 OCI 归档。基础镜像按多架构索引摘要固定；构建阶段在构建平台上交叉编译，无需模拟。后端以非特权用户运行，并写入版本和提交号（`veilpost-api --version`）；代理是附带前端生产构建的 Caddy。
+- 部署包包含按索引摘要固定两个镜像的 `compose.yaml`、`veilpost` 管理脚本、`install.sh`，以及作为 `README.md` 的[安装说明](install.zh-CN.md)（英文）。`veilpost-VERSION-install.sh` 是写入了部署包 SHA-256 的同一安装脚本：它下载所属版本的部署包，校验后再使用。
 - 两个代理程序包包含无 CGO 依赖的 Linux `veilpost-agent` 及其说明，在节点服务器上使用；同样写入版本、提交号，运行 `./veilpost-agent version` 查看。
-- `manifest.json` 记录版本、提交、提交时间、工作区状态与各包的 SHA-256；`SHA256SUMS` 同时校验五个归档和 manifest。
-- 归档使用排序后的文件、固定权限和提交时间，不携带机器路径、文件所有者或生成时间；拒绝打包符号链接。相同版本、提交、源文件和工具链可生成一致的归档。
-- 只打包明确列出的构建文件，不包含 `.env`、运行记录、VPN 配置副本或密钥。`backend.env.example` 仅作参考，程序不会自动加载它。
+- `manifest.json` 记录版本、提交、提交时间、工作区状态、各资产的 SHA-256，以及各镜像的仓库和摘要；`SHA256SUMS` 同时校验四个资产和 manifest。
+- 归档使用排序后的文件、固定权限和提交时间，不携带机器路径、文件所有者或生成时间；拒绝打包符号链接。镜像层同样使用提交时间。
+- 只打包明确列出的文件，不包含 `.env`、运行记录、VPN 配置副本或密钥。
 
-本地允许从未提交的工作区生成预览包，但 manifest 会标记 `dirty: true`，发布脚本拒绝上传这种包。CI 打包要求工作区干净，且版本标签指向当前 HEAD。已有输出目录不会覆盖；需要重复验证同版本时可指定另一个被忽略的目录，例如：
+镜像发布到 `ghcr.io/OWNER/veilpost-backend` 和 `ghcr.io/OWNER/veilpost-proxy`，其中 `OWNER` 是 `GITHUB_REPOSITORY` 所有者的小写形式（未设置时为 `wheakerd/veilpost`）；`VPN_IMAGE_NAMESPACE` 可指定其他镜像仓库路径。
 
-```bash
-RELEASE_DIR=.runtime/release-preview make release VERSION=v0.1.0-rc.1
-```
-
-后端包解压后可直接运行：
+本地允许从未提交的工作区生成预览产物，但 manifest 会标记 `dirty: true`，发布脚本拒绝上传。CI 打包要求工作区干净，且版本标签指向当前 HEAD。已有输出目录不会覆盖；需要重复验证同版本时可指定其他被忽略的目录，例如：
 
 ```bash
-sha256sum --ignore-missing --check SHA256SUMS
-tar -xzf veilpost-v0.1.0-linux-amd64.tar.gz
-./veilpost-api --version
-VPN_HTTP_ADDR=127.0.0.1:8080 VPN_DATA_DIR=/var/lib/veilpost VPN_PUBLIC_ORIGIN=https://console.example ./veilpost-api
+RELEASE_DIR=.runtime/release-preview IMAGE_DIR=.runtime/image-preview make release VERSION=v0.1.0-rc.1
 ```
 
-发布工作流提供用于 Linux 宿主机安装的归档。[宿主机安装说明](#在-linux-宿主机安装)
+不经镜像仓库试用预览版时，用 `docker load -i` 加载归档，再运行部署包中的 `install.sh`；加载的镜像带有 `compose.yaml` 固定的摘要。
 
 ## GitHub Actions
 
@@ -115,6 +87,7 @@ VPN_HTTP_ADDR=127.0.0.1:8080 VPN_DATA_DIR=/var/lib/veilpost VPN_PUBLIC_ORIGIN=ht
 4. `make check` 和 `make build`。
 5. 失败时保留浏览器诊断产物 7 天。
 6. 使用一次性 Compose 环境检查认证和数据持久化。
+7. 构建生产镜像，用 `deploy/install.sh` 安装为一次性项目 `veilpost-ci-prod`，并用 `scripts/production-smoke.py` 检查：使用初始化令牌完成首次初始化、代理的路由和安全响应头、代理重启后的重新配置，以及宿主机无法访问内部网络。
 
 GitHub Actions 从 `.github/workflows/` 发现工作流 YAML。适配其他 CI 平台时，在运行器上安装仓库指定版本的工具链和 Playwright Chromium，再从仓库根目录运行 `make install`、`make check` 和 `make build`。支持 Docker 的运行器还可执行一次性 Compose 冒烟检查。
 
@@ -123,11 +96,14 @@ GitHub Actions 从 `.github/workflows/` 发现工作流 YAML。适配其他 CI �
 `.github/workflows/release.yml` 由推送 `v*` 标签触发；不符合上述版本格式的标签会失败，不会发布。
 
 1. 复用完整 CI，通过后才进入打包。
-2. 从标签对应的干净 checkout 构建五个归档（前端、两个架构的后端和两个架构的节点代理），上传临时 Actions artifact。
-3. 独立发布 job 下载产物，重新检查清单、SHA-256、版本与标签提交一致性。
-4. GitHub CLI 创建 Release 并附加全部七个文件（五个归档、`manifest.json` 与 `SHA256SUMS`），生成发布说明。带 `-rc.1` 等后缀的版本发布为 prerelease，不标记 Latest。
+2. 从标签对应的干净 checkout 构建两个镜像归档、部署包、独立安装脚本和两个架构的节点代理，上传为临时 Actions artifact。
+3. 独立发布 job 下载产物，重新检查清单、SHA-256、镜像摘要、版本与标签提交一致性。
+4. 登录 GitHub Container Registry，用 `skopeo copy --all --preserve-digests` 以版本标签推送每个镜像归档，并检查镜像仓库提供的正是构建出的摘要。版本标签已指向其他摘要时发布中止；已指向相同摘要时保持不变。
+5. GitHub CLI 创建 Release 并附加全部六个文件（四个资产、`manifest.json` 与 `SHA256SUMS`），生成发布说明。带 `-rc.1` 等后缀的版本发布为 prerelease，不标记 Latest。
 
-所有外部 Actions 固定到完整 commit SHA，并在注释记录版本。检查与打包 job 只有 `contents: read`；只有发布 job 获得 `contents: write`，且仅发布步骤设置 `GH_TOKEN`。使用 GitHub 自动提供的 `GITHUB_TOKEN`，无需添加个人访问令牌。仓库或组织必须允许这些 Actions 以及所请求的发布权限。
+所有外部 Actions 固定到完整 commit SHA，并在注释记录版本。检查与打包 job 只有 `contents: read`；只有发布 job 获得 `contents: write` 和 `packages: write`，且仅其登录镜像仓库与发布步骤设置 `GH_TOKEN`。使用 GitHub 自动提供的 `GITHUB_TOKEN`，无需添加个人访问令牌。仓库或组织必须允许这些 Actions 以及所请求的权限。
+
+GitHub 在首次发布时把两个软件包创建为私有。请在软件包设置中把两者设为公开（或为安装主机配置镜像仓库登录），否则主机上的 `docker compose pull` 会失败。
 
 先提交代码与工作流，并把对应提交推送到仓库，再创建和推送版本标签：
 
@@ -136,17 +112,17 @@ git tag -a v0.1.0 -m "Release v0.1.0"
 git push origin refs/tags/v0.1.0
 ```
 
-自动化不会创建或移动 Git 标签，不覆盖已有 Release。GitHub CLI 先创建草稿、上传资产，成功后公开；若上传中断留下草稿，需要人工核对并清理该失败草稿后再重跑，避免覆盖已有版本。
+自动化不会创建或移动 Git 标签，不覆盖已有 Release，也不会把镜像标签改指到其他摘要。GitHub CLI 先创建草稿、上传资产，成功后公开；若上传中断留下草稿，需要人工核对并清理该失败草稿后再重跑，避免覆盖已有版本。
 
 ## 本地发布前校验
 
-在干净、已打版本标签的提交上生成发布包后，可以进行完全本地的发布前检查：
+在干净、已打版本标签的提交上生成发布产物后，可以进行完全本地的发布前检查：
 
 ```bash
 VERSION=v0.1.0 GITHUB_REPOSITORY=wheakerd/veilpost \
   python3 scripts/publish.py --dry-run
 ```
 
-该命令不联系 GitHub。实际手动发布使用 `GITHUB_REPOSITORY=wheakerd/veilpost make publish VERSION=v0.1.0`，需要已登录的 GitHub CLI 或有适当权限的 `GH_TOKEN`；远端标签必须已存在。
+该命令既不联系镜像仓库也不联系 GitHub；它同时按清单检查镜像归档。实际手动发布使用 `GITHUB_REPOSITORY=wheakerd/veilpost make publish VERSION=v0.1.0`，需要已登录 `ghcr.io` 且有权写入软件包的 `skopeo`，以及已登录的 GitHub CLI 或有适当权限的 `GH_TOKEN`；远端标签必须已存在。
 
-本地检查不能证明 GitHub 托管运行器已成功运行。首次远端发布仍需在提交并推送工作流后，检查 Actions 执行结果及 Release 附件。
+本地检查不能证明 GitHub 托管运行器已成功运行，也不能证明镜像已到达镜像仓库。首次远端发布仍需在提交并推送工作流后，检查 Actions 执行结果、两个软件包及 Release 附件。

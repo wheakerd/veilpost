@@ -17,8 +17,8 @@ HELP = """Veilpost — root commands
   make test      Script tests, Go/SQLite and agent race tests, real-backend browser tests
   make check     Formatting, vet, dependency/reference checks, then all tests
   make build     Build dist/frontend, app/backend/bin/veilpost-api and app/agent/bin/veilpost-agent
-  make release VERSION=v0.1.0   Build local versioned release archives
-  make publish VERSION=v0.1.0   Publish checked archives for an existing tag
+  make release VERSION=v0.1.0   Build local release assets and multi-architecture image archives
+  make publish VERSION=v0.1.0   Publish checked images and release assets for an existing tag
   make admin-create  Create an administrator; generate a password when no terminal is attached
   make admin-create GENERATE_PASSWORD=1 USERNAME=admin  Generate and save a random password
   make admin-reset-password USERNAME=admin    Reset a password and revoke the account's sessions
@@ -58,7 +58,8 @@ def check():
     frontend('run', 'lint')
     frontend('x', 'prettier', '--config', '.prettierrc.json', '--check',
              '../../README.md', '../../README.zh-CN.md', '../backend/README.md', '../backend/README.zh-CN.md',
-             '../agent/README.md', '../agent/README.zh-CN.md', '../../docs', '../../.github')
+             '../agent/README.md', '../agent/README.zh-CN.md', '../../docs', '../../.github', '../../deploy',
+             '../../docker/proxy')
     backend_make('fmt-check')
     backend_make('vet')
     run([go_binary(), 'mod', 'verify'], cwd=BACKEND, env=go_environment())
