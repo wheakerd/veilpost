@@ -82,7 +82,7 @@ func (s *Service) covering(ctx context.Context, db querier, domain string) ([]Se
 	type stored struct {
 		id, chain string
 		key       []byte
-		updated   int64
+		updated   time.Time
 	}
 	var records []stored
 	for rows.Next() {
@@ -112,7 +112,7 @@ func (s *Service) covering(ctx context.Context, db querier, domain string) ([]Se
 		if _, err := tls.X509KeyPair([]byte(record.chain), key); err != nil {
 			continue
 		}
-		result = append(result, Served{ID: record.id, Chain: record.chain, Key: string(key), NotAfter: leaf.NotAfter, UpdatedAt: time.UnixMilli(record.updated)})
+		result = append(result, Served{ID: record.id, Chain: record.chain, Key: string(key), NotAfter: leaf.NotAfter, UpdatedAt: record.updated})
 	}
 	slices.SortFunc(result, func(a, b Served) int {
 		if order := b.NotAfter.Compare(a.NotAfter); order != 0 {

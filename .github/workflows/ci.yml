@@ -38,8 +38,14 @@ jobs:
               run: bunx playwright install --with-deps chromium
             - name: Validate workflow syntax and expressions
               run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color
+            # Go and browser tests run against a disposable PostgreSQL
+            # container that scripts/test-database.py starts and removes, the
+            # same path as a local `make check`.
             - name: Run all checks and tests
               run: make check
+            - name: Confirm that no test database container is left behind
+              if: always()
+              run: test -z "$(docker ps --all --quiet --filter label=veilpost.test-database=true)"
             - name: Build production artifacts
               run: make build
             - name: Retain browser failure diagnostics

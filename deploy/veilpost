@@ -232,14 +232,15 @@ env_set() {
     env_update "$1" "$2"
 }
 
-# write_env PROJECT IP PORT: the first settings of a new installation.
+# write_env PROJECT IP PORT SUBNET: the first settings of a new installation.
 write_env() {
     temporary=$(mktemp "$dir/.env.XXXXXX")
     printf '%s\n' \
         '# Veilpost settings; change them with `veilpost set-ip`, `set-port`, `bind-domain` and `unbind-domain`.' \
         "COMPOSE_PROJECT_NAME=$1" \
         "VPN_ACCESS_IP=$2" \
-        "VPN_ACCESS_PORT=$3" >"$temporary"
+        "VPN_ACCESS_PORT=$3" \
+        "VPN_DATABASE_SUBNET=$4" >"$temporary"
     chmod 600 "$temporary"
     mv -f "$temporary" "$env_file"
 }
@@ -272,6 +273,10 @@ load_settings() {
             fail "Invalid VPN_ACCESS_DOMAIN in $env_file; \`veilpost unbind-domain\` restores IP access."
     fi
     console=$(console_url "$access_ip" "$access_port" "$access_domain")
+    # Saved at the first installation; older settings files use the default.
+    database_subnet=$(env_get VPN_DATABASE_SUBNET)
+    database_subnet=${database_subnet:-10.250.250.240/29}
+    valid_subnet "$database_subnet" || fail "Invalid VPN_DATABASE_SUBNET in $env_file."
 }
 
 # uses_internal_ca: whether the console's certificate comes from Caddy's
@@ -478,6 +483,8 @@ admin_with_password() {
 # ---- Commands --------------------------------------------------------------
 
 start_stack() {
+    require_existing_secrets
+    ensure_database_files
     compose config --quiet
     compose pull --quiet --policy missing
     compose up -d --wait --wait-timeout 180
@@ -568,6 +575,7 @@ ca_fingerprint() {
 }
 
 status() {
+    validate_secrets
     compose ps
     if case "$(console_get /api/ready 2>/dev/null || :)" in *'"ready"'*) true ;; *) false ;; esac then
         printf 'Console: %s (ready)\n' "$console"
@@ -591,9 +599,12 @@ sha256_of() {
 }
 
 # upgrade VERSION: install the deployment files of another release and
-# restart the stack on its images. Data volumes and .env are kept.
+# restart the stack on its images. Data volumes, .env and the database
+# password are kept.
 upgrade() {
     valid_version "$1" || fail 'Give the release version, for example v0.2.0.'
+    # Before anything is downloaded or replaced.
+    require_existing_secrets
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     base="https://github.com/$release_repository/releases/download/$1"
@@ -605,7 +616,7 @@ upgrade() {
     [ -n "$expected" ] && [ "$(sha256_of "$work/$bundle")" = "$expected" ] || fail 'The downloaded bundle does not match SHA256SUMS.'
     mkdir "$work/bundle"
     tar -xzf "$work/$bundle" -C "$work/bundle"
-    for file in compose.yaml veilpost; do
+    for file in compose.yaml veilpost database-init.sh; do
         [ -f "$work/bundle/$file" ] && [ ! -L "$work/bundle/$file" ] || fail "The bundle has no $file."
     done
     run_docker compose --project-directory "$dir" --env-file "$env_file" -f "$work/bundle/compose.yaml" -p "$project" config --quiet ||
@@ -616,13 +627,157 @@ upgrade() {
 
 # install_files SOURCE: copy the deployment files into the installation.
 install_files() {
-    for file in compose.yaml veilpost; do
+    for file in compose.yaml veilpost database-init.sh; do
         cp "$1/$file" "$dir/.$file.new"
     done
-    chmod 644 "$dir/.compose.yaml.new"
+    chmod 644 "$dir/.compose.yaml.new" "$dir/.database-init.sh.new"
     chmod 755 "$dir/.veilpost.new"
     mv -f "$dir/.compose.yaml.new" "$dir/compose.yaml"
+    mv -f "$dir/.database-init.sh.new" "$dir/database-init.sh"
     mv -f "$dir/.veilpost.new" "$dir/veilpost"
+}
+
+# ---- Database files ----------------------------------------------------------
+
+secrets_dir() { printf '%s/secrets\n' "$dir"; }
+
+# owner_of PATH: the numeric owner of PATH.
+owner_of() {
+    # shellcheck disable=SC2012
+    set -- $(ls -ldn -- "$1")
+    printf '%s\n' "$3"
+}
+
+# mode_of PATH: the permission string of PATH, such as drwx------, without
+# the SELinux marker; an access control list keeps its "+".
+mode_of() {
+    # shellcheck disable=SC2012
+    set -- $(ls -ldn -- "$1")
+    printf '%s\n' "${1%.}"
+}
+
+# validate_secrets: before any access to the database passwords, secrets/
+# must be a real directory (not a symbolic link) of the installation's
+# owner with mode 0700. A wrong mode is fixed when this user owns the
+# directory; anything else stops the command. A missing directory is fine
+# here; ensure_database_files creates it.
+validate_secrets() {
+    secrets=$(secrets_dir)
+    if [ -L "$secrets" ]; then
+        fail "$secrets is a symbolic link; it must be a directory of this installation."
+    fi
+    [ -e "$secrets" ] || return 0
+    [ -d "$secrets" ] || fail "$secrets is not a directory."
+    [ "$(owner_of "$secrets")" = "$(owner_of "$dir")" ] ||
+        fail "$secrets does not belong to the owner of $dir; give it to that user (chown) with mode 0700."
+    case "$(mode_of "$secrets")" in
+    drwx------) ;;
+    *)
+        if [ "$(owner_of "$secrets")" = "$(effective_uid)" ] && chmod 700 -- "$secrets"; then
+            printf 'Fixed the mode of %s to 0700.\n' "$secrets"
+        else
+            fail "$secrets must be mode 0700 without other permissions; run \`chmod 700 $secrets\` (and remove any ACL) as its owner."
+        fi
+        ;;
+    esac
+}
+
+database_volume() { printf '%s_database-data\n' "$project"; }
+
+# require_existing_secrets: when the database volume of this installation
+# exists, its passwords must exist too, because the volume was initialized
+# with them; a new password would lock the backend out. Runs before any
+# deployment file changes.
+require_existing_secrets() {
+    validate_secrets
+    run_docker volume inspect "$(database_volume)" >/dev/null 2>&1 || return 0
+    for name in database-password database-superuser-password; do
+        file=$(secrets_dir)/$name
+        if [ ! -f "$file" ] || [ -L "$file" ] || [ ! -s "$file" ]; then
+            fail "The database volume $(database_volume) exists, but $file is missing; restore secrets/ from a backup of this installation. Nothing was changed."
+        fi
+    done
+}
+
+# publish_password FILE: write a new random password to FILE unless it
+# exists. It is written to a unique temporary file in the same directory and
+# published with ln, which never replaces an existing file, so FILE appears
+# complete or not at all. The password is never printed.
+publish_password() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] ||
+            fail "$1 is not a regular, non-empty file; restore it from a backup of this installation."
+        return 0
+    fi
+    temporary=$(mktemp "$(secrets_dir)/.password.XXXXXX") || fail "Cannot write to $(secrets_dir)."
+    if ! { openssl rand -hex 32 >"$temporary" && generated=$(cat "$temporary") && [ "${#generated}" -eq 64 ] && chmod 644 "$temporary"; }; then
+        generated=''
+        rm -f "$temporary"
+        fail 'Cannot generate the database password.'
+    fi
+    generated=''
+    if ! ln "$temporary" "$1" 2>/dev/null; then
+        rm -f "$temporary"
+        [ -f "$1" ] && [ -s "$1" ] || fail "Cannot write $1."
+        return 0
+    fi
+    rm -f "$temporary"
+}
+
+# database_hba CLIENTS: the database's access rules, which it loads
+# read-only at every start. scripts/tooling.py (database_hba) and the native
+# development mode write the same text.
+database_hba() {
+    printf '%s\n' \
+        '# Written by Veilpost; the database loads it read-only at every start.' \
+        '# TYPE  DATABASE  USER      ADDRESS  METHOD' \
+        'local   all       postgres           trust' \
+        'local   all       all                scram-sha-256' \
+        "host    veilpost  veilpost  $1  scram-sha-256"
+}
+
+# ensure_database_files: create secrets/ (0700) and its two passwords once
+# (the backend role's and the superuser's, 0644 so that the containers' users
+# read them through their bind mounts), and write database-hba.conf from the
+# saved database subnet. Existing passwords are never replaced.
+ensure_database_files() {
+    validate_secrets
+    secrets=$(secrets_dir)
+    if [ ! -e "$secrets" ]; then
+        mkdir -m 700 -- "$secrets" || fail "Cannot create $secrets."
+        validate_secrets
+    fi
+    publish_password "$secrets/database-password"
+    publish_password "$secrets/database-superuser-password"
+    if [ -z "$(env_get VPN_DATABASE_SUBNET)" ]; then
+        env_set VPN_DATABASE_SUBNET "$database_subnet"
+    fi
+    hba=$dir/database-hba.conf
+    temporary=$(mktemp "$dir/.database-hba.XXXXXX") || fail "Cannot write to $dir."
+    if ! { database_hba "$database_subnet" >"$temporary" && chmod 644 "$temporary" && mv -f "$temporary" "$hba"; }; then
+        rm -f "$temporary"
+        fail "Cannot write $hba."
+    fi
+}
+
+# valid_subnet RANGE: an IPv4 network in CIDR form, such as 10.250.250.240/29.
+valid_subnet() {
+    case "$1" in */*) ;; *) return 1 ;; esac
+    address=${1%/*}
+    bits=${1#*/}
+    case "$bits" in '' | *[!0-9]* | 0?*) return 1 ;; esac
+    [ "$bits" -le 32 ] || return 1
+    case "$address" in '' | *[!0-9.]* | .* | *. | *..*) return 1 ;; esac
+    saved_ifs=$IFS
+    IFS=.
+    # shellcheck disable=SC2086
+    set -- $address
+    IFS=$saved_ifs
+    [ "$#" -eq 4 ] || return 1
+    for octet in "$@"; do
+        case "$octet" in 0?*) return 1 ;; esac
+        [ "$octet" -le 255 ] || return 1
+    done
 }
 
 usage() {
@@ -630,7 +785,7 @@ usage() {
 Usage: veilpost COMMAND [ARGUMENTS]
 
   status                    Show the containers and whether the console answers
-  logs [-f] [backend|proxy] Show recent logs
+  logs [-f] [backend|proxy|database]  Show recent logs
   start | stop | restart    Start, stop, or restart the stack
   setup-token               Print a setup link until the first administrator exists
   admin-create [USERNAME]   Create an administrator (password from the terminal or stdin)
@@ -664,7 +819,7 @@ main() {
     [ "$command" != unbind-domain ] || recovering=true
     use_directory "$(CDPATH='' cd -- "$script_parent" && pwd -P)"
     # The installation's .env is the only source of these settings.
-    unset VPN_ACCESS_IP VPN_ACCESS_PORT VPN_ACCESS_DOMAIN VPN_ACCESS_IP_PORT COMPOSE_PROJECT_NAME
+    unset VPN_ACCESS_IP VPN_ACCESS_PORT VPN_ACCESS_DOMAIN VPN_ACCESS_IP_PORT VPN_DATABASE_SUBNET COMPOSE_PROJECT_NAME
     case "$command" in
     status) status ;;
     logs)
@@ -673,7 +828,7 @@ main() {
             follow=--follow
             shift
         fi
-        case "${1:-}" in '' | backend | proxy) ;; *) fail 'logs takes -f and backend or proxy.' ;; esac
+        case "${1:-}" in '' | backend | proxy | database) ;; *) fail 'logs takes -f and backend, proxy or database.' ;; esac
         compose logs --tail 100 $follow ${1:-}
         ;;
     start) start_stack ;;

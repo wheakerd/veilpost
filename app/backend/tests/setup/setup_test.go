@@ -12,6 +12,7 @@ import (
 
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
 	"github.com/wheakerd/veilpost/app/backend/internal/setup"
+	"github.com/wheakerd/veilpost/app/backend/tests/internal/testdb"
 )
 
 const password = "correct-password-for-real-tests"
@@ -54,11 +55,7 @@ func (o *output) events(t *testing.T) []setup.Event {
 
 func open(t *testing.T) *auth.Service {
 	t.Helper()
-	service, err := auth.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { service.Close() })
+	service := testdb.Service(t)
 	return service
 }
 

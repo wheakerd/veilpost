@@ -32,6 +32,7 @@ export const test = base.extend<{ account: Account }>({
             {
                 env: {
                     ...process.env,
+                    ...info.database,
                     VPN_ENV: 'development',
                     VPN_DATA_DIR: info.dataDir,
                 },
@@ -55,6 +56,7 @@ export function issueSetupToken() {
         {
             env: {
                 ...process.env,
+                ...info.database,
                 VPN_ENV: 'development',
                 VPN_DATA_DIR: info.dataDir,
                 VPN_ACCESS_IP: '127.0.0.1',
@@ -156,24 +158,36 @@ export async function expireSession(page: Page) {
         (item) => item.name === 'vpn_session',
     )!
     const tokenHash = createHash('sha256').update(cookie.value).digest('hex')
+    // Only test databases of this run, as the limited test role on the
+    // container socket, and only a hex digest goes into SQL.
+    const name: string = info.database.VPN_DATABASE_NAME
+    const user: string = info.database.VPN_DATABASE_USER
+    if (
+        !/^veilpost_e2e_main_[0-9a-f]+$/.test(name) ||
+        user !== 'veilpost_test' ||
+        !/^[0-9a-f]{64}$/.test(tokenHash)
+    ) {
+        throw new Error('Unexpected test database or session')
+    }
     execFileSync(
-        'python3',
+        'docker',
         [
-            '-c',
-            `import json,sqlite3,sys,pathlib,time
-p=json.load(sys.stdin)
-directory=pathlib.Path(p['directory']).resolve()
-assert directory.parent == pathlib.Path(p['root']).resolve()
-with sqlite3.connect(directory/'auth.sqlite') as db:
- db.execute('UPDATE sessions SET expires_at=? WHERE token_hash=?',(int(time.time()*1000)-1,p['hash']))
-`,
+            'exec',
+            '-i',
+            info.databaseContainer,
+            'psql',
+            '-q',
+            '--no-psqlrc',
+            '-v',
+            'ON_ERROR_STOP=1',
+            '-U',
+            user,
+            '-d',
+            name,
         ],
         {
-            input: JSON.stringify({
-                directory: info.dataDir,
-                root: resolve(root, '.runtime/e2e'),
-                hash: tokenHash,
-            }),
+            input: `UPDATE sessions SET expires_at=now()-interval '1 millisecond' WHERE token_hash='${tokenHash}';\n`,
+            stdio: ['pipe', 'pipe', 'pipe'],
         },
     )
 }

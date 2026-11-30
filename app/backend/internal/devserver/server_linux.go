@@ -44,6 +44,9 @@ type Server struct {
 	directory string
 	runtime   string
 	output    io.Writer
+	database  Database
+	// readyTimeout bounds how long start waits for /api/ready.
+	readyTimeout time.Duration
 }
 
 // Frontend runs an action in the frontend controller with the backend lock
@@ -60,9 +63,11 @@ func New(backendDirectory string, output io.Writer) (*Server, error) {
 		return nil, err
 	}
 	return &Server{
-		directory: directory,
-		runtime:   filepath.Join(directory, "../../.runtime/backend-dev"),
-		output:    output,
+		directory:    directory,
+		runtime:      filepath.Join(directory, "../../.runtime/backend-dev"),
+		output:       output,
+		database:     newContainerDatabase(filepath.Join(directory, "../.."), output),
+		readyTimeout: 25 * time.Second,
 	}, nil
 }
 
@@ -252,26 +257,40 @@ func (record *processRecord) address() string {
 	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
 }
 
+// ready reports whether the process is the Veilpost backend (/api/health)
+// and is ready, which includes its database (/api/ready).
 func (record *processRecord) ready(ctx context.Context) bool {
 	if record.Port == nil || (record.IP != "" && record.IP != loopback) {
 		return false
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, record.address()+"/api/health", nil)
-	if err != nil {
+	health, ok := record.get(ctx, "/api/health")
+	if !ok || len(health) != 2 || health["status"] != "ok" || health["service"] != "veilpost" {
 		return false
+	}
+	readiness, ok := record.get(ctx, "/api/ready")
+	return ok && readiness["status"] == "ready"
+}
+
+// get fetches a small JSON object of string values; false unless 200.
+func (record *processRecord) get(ctx context.Context, path string) (map[string]string, bool) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, record.address()+path, nil)
+	if err != nil {
+		return nil, false
 	}
 	response, err := healthClient.Do(request)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return false
+		return nil, false
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 4096))
-	var health map[string]string
-	return err == nil && json.Unmarshal(body, &health) == nil &&
-		len(health) == 2 && health["status"] == "ok" && health["service"] == "veilpost"
+	var values map[string]string
+	if err != nil || json.Unmarshal(body, &values) != nil {
+		return nil, false
+	}
+	return values, true
 }
 
 func (s *Server) printStatus(record *processRecord, ready bool) {
@@ -288,21 +307,35 @@ func (s *Server) status(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	database, databaseReady := s.database.Status(ctx)
 	if !s.owns(record) {
 		fmt.Fprintln(s.output, "backend: STOPPED")
+		fmt.Fprintln(s.output, database)
 		return false, nil
 	}
 	ready := record.ready(ctx)
 	s.printStatus(record, ready)
-	return ready, nil
+	fmt.Fprintln(s.output, database)
+	return ready && databaseReady, nil
 }
 
+// stop stops the backend, then its database; the database keeps its data.
+// A process this server cannot prove it started keeps running, and so does
+// the database it may use.
 func (s *Server) stop() error {
 	record, err := s.readRecord()
 	if err != nil {
 		return err
 	}
-	return s.stopRecord(record)
+	foreign := record != nil && !s.owns(record) && processIdentity(record.PID) != nil
+	if err := s.stopRecord(record); err != nil {
+		return err
+	}
+	if foreign {
+		fmt.Fprintln(s.output, "database: kept running for a backend process this checkout does not own")
+		return nil
+	}
+	return s.database.Stop()
 }
 
 func (s *Server) stopRecord(record *processRecord) error {
@@ -352,7 +385,10 @@ func removeIfPresent(path string) error {
 	return err
 }
 
-func (s *Server) start(ctx context.Context) (bool, error) {
+// start reconciles the database first, then builds and starts the backend
+// and waits until /api/ready answers. When starting fails, a database
+// container this call started is removed again.
+func (s *Server) start(ctx context.Context) (started bool, err error) {
 	record, err := s.readRecord()
 	if err != nil {
 		return false, err
@@ -363,6 +399,15 @@ func (s *Server) start(ctx context.Context) (bool, error) {
 		}
 		s.printStatus(record, true)
 		return false, nil
+	}
+	databaseEnv, databaseStarted, err := s.database.Start(ctx)
+	defer func() {
+		if err != nil && databaseStarted {
+			err = errors.Join(err, s.database.Stop())
+		}
+	}()
+	if err != nil {
+		return false, fmt.Errorf("start the development database: %w", err)
 	}
 	build := exec.CommandContext(ctx, "make", "--no-print-directory", "build")
 	build.Dir, build.Stdout, build.Stderr = s.directory, s.output, s.output
@@ -387,10 +432,11 @@ func (s *Server) start(ctx context.Context) (bool, error) {
 
 	cmd := exec.Command(filepath.Join(s.directory, "bin/veilpost-api"), "--listen-file", announcement)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = s.directory, log, log
-	cmd.Env = append(os.Environ(),
+	// backend-data keeps only master.key; the data lives in the database.
+	cmd.Env = append(append(os.Environ(),
 		"VPN_HTTP_ADDR="+loopback+":0", "VPN_SHUTDOWN_TIMEOUT=10s", "VPN_ENV=development",
 		"VPN_DATA_DIR="+filepath.Join(s.runtime, "../backend-data"),
-	)
+	), databaseEnv...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return false, err
@@ -415,7 +461,7 @@ func (s *Server) start(ctx context.Context) (bool, error) {
 }
 
 func (s *Server) waitReady(ctx context.Context, record *processRecord, announcement string) error {
-	wait, cancel := context.WithTimeout(ctx, 25*time.Second)
+	wait, cancel := context.WithTimeout(ctx, s.readyTimeout)
 	defer cancel()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()

@@ -2,7 +2,7 @@
 
 English | [简体中文](install.zh-CN.md)
 
-Veilpost runs on a Linux host as a Docker Compose stack of two containers: `backend` (the `veilpost-api` service and its SQLite data) and `proxy` (Caddy with the console's static files). The proxy publishes the only port; the backend configures it through Caddy's admin API on an internal network. Neither container mounts the Docker socket.
+Veilpost runs on a Linux host as a Docker Compose stack of three containers: `backend` (the `veilpost-api` service), `database` (PostgreSQL 18, which holds the console's data), and `proxy` (Caddy with the console's static files). The proxy publishes the only port; the backend configures it through Caddy's admin API on an internal network. The database publishes no port and shares a second internal network with the backend only. No container mounts the Docker socket.
 
 ## Install
 
@@ -17,7 +17,7 @@ The installer:
 
 1. Installs only what is missing: Docker Engine with the Compose plugin, `curl`, `openssl`, and `tar`. It reads `/etc/os-release` and uses the distribution's packages (Ubuntu, Fedora, Alpine, Arch, openSUSE) or Docker's official repository (Debian, RHEL, CentOS Stream, Rocky Linux, AlmaLinux). It never upgrades the whole system, and it stops with an error on other distributions or without root or `sudo`.
 2. Downloads the deployment bundle of its release (`veilpost-VERSION-deploy.tar.gz`) and checks its SHA-256 before using it.
-3. Creates the installation directory (default `/opt/veilpost`) and asks for the console IP address (default `127.0.0.1`) and port (default: a random free port from 10000–32767). It writes them to `/opt/veilpost/.env` with mode `0600`.
+3. Creates the installation directory (default `/opt/veilpost`) and asks for the console IP address (default `127.0.0.1`) and port (default: a random free port from 10000–32767). It writes them to `/opt/veilpost/.env` with mode `0600`, together with the database network (`VPN_DATABASE_SUBNET`, default `10.250.250.240/29`; set it in the installer's environment to choose another). It generates two random database passwords in `/opt/veilpost/secrets/`, one for the backend's role and one for the database superuser, and writes the database's access rules to `/opt/veilpost/database-hba.conf`. The passwords are never printed.
 4. Pulls the images, which the released `compose.yaml` pins by digest, starts the stack, and installs the `veilpost` command in `/usr/local/bin`.
 5. While no administrator exists, prints a single-use setup link (valid for 15 minutes) and waits; it prints a new link when one expires. Open the link, create the administrator, and turn on two-step verification under **Account security**.
 
@@ -69,41 +69,49 @@ While a domain is bound:
 
 ## Manager command
 
-| Command                                    | Purpose                                                                                 |
-| ------------------------------------------ | --------------------------------------------------------------------------------------- |
-| `veilpost status`                          | Containers, the console address, and whether it answers                                 |
-| `veilpost logs [-f] [backend\|proxy]`      | Recent logs                                                                             |
-| `veilpost start` / `stop` / `restart`      | Start, stop, or restart the stack                                                       |
-| `veilpost setup-token`                     | Print setup links until the first administrator exists                                  |
-| `veilpost admin-create [USERNAME]`         | Create an administrator in the terminal                                                 |
-| `veilpost admin-reset-password USERNAME`   | Replace a forgotten password and revoke the account's sessions                          |
-| `veilpost admin-reset-two-factor USERNAME` | Remove lost two-step verification and revoke the account's sessions                     |
-| `veilpost set-ip IP`                       | Serve the console on another IP address of this host                                    |
-| `veilpost set-port PORT\|random`           | Serve the console on another port (IP access only)                                      |
-| `veilpost bind-domain DOMAIN`              | Serve the console only at `https://DOMAIN` on port 443                                  |
-| `veilpost unbind-domain`                   | Remove the domain and restore access by IP                                              |
-| `veilpost ca-fingerprint`                  | Fingerprint of the internal CA (non-loopback IP only; not used while a domain is bound) |
-| `veilpost upgrade VERSION`                 | Install the deployment files and images of another release                              |
-| `veilpost version`                         | The installed release                                                                   |
+| Command                                         | Purpose                                                                                 |
+| ----------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `veilpost status`                               | Containers, the console address, and whether it answers                                 |
+| `veilpost logs [-f] [backend\|proxy\|database]` | Recent logs                                                                             |
+| `veilpost start` / `stop` / `restart`           | Start, stop, or restart the stack                                                       |
+| `veilpost setup-token`                          | Print setup links until the first administrator exists                                  |
+| `veilpost admin-create [USERNAME]`              | Create an administrator in the terminal                                                 |
+| `veilpost admin-reset-password USERNAME`        | Replace a forgotten password and revoke the account's sessions                          |
+| `veilpost admin-reset-two-factor USERNAME`      | Remove lost two-step verification and revoke the account's sessions                     |
+| `veilpost set-ip IP`                            | Serve the console on another IP address of this host                                    |
+| `veilpost set-port PORT\|random`                | Serve the console on another port (IP access only)                                      |
+| `veilpost bind-domain DOMAIN`                   | Serve the console only at `https://DOMAIN` on port 443                                  |
+| `veilpost unbind-domain`                        | Remove the domain and restore access by IP                                              |
+| `veilpost ca-fingerprint`                       | Fingerprint of the internal CA (non-loopback IP only; not used while a domain is bound) |
+| `veilpost upgrade VERSION`                      | Install the deployment files and images of another release                              |
+| `veilpost version`                              | The installed release                                                                   |
 
 The administrator commands read the password from the terminal without echo, or as one line of standard input; it never appears in arguments or environment variables. Usernames are 3–64 ASCII letters, digits, dots, underscores, or hyphens; passwords are at least 12 characters. The backend operations run as `veilpost-api` commands inside the backend container.
 
-`veilpost upgrade v0.2.0` downloads that release's bundle, checks it against the release's `SHA256SUMS`, replaces `compose.yaml` and the `veilpost` script, pulls the pinned images, and recreates the stack. `.env` and the data volumes stay.
+`veilpost upgrade v0.2.0` downloads that release's bundle, checks it against the release's `SHA256SUMS`, replaces `compose.yaml`, `database-init.sh`, and the `veilpost` script, pulls the pinned images, and recreates the stack. `.env`, the database passwords, and the data volumes stay. A release that moves to another PostgreSQL major version needs a dump and restore of the database, which `upgrade` does not do.
+
+The installer, `veilpost start`, and `veilpost upgrade` check `secrets/` before they use the database passwords, and `veilpost status` checks it too: it must be a directory, not a symbolic link, that belongs to the owner of the installation directory and has mode `0700`. They fix the mode when they own the directory and stop otherwise. `status` checks only the directory, not the password files. When the database volume exists but a password file is missing, the installer, `start`, and `upgrade` stop before changing anything and ask you to restore `secrets/` from a backup, because a new password would lock the backend out of the existing database. A password is written once, through a temporary file in `secrets/`, and never replaces an existing file.
 
 ## Files and data
 
-| Path or volume        | Content                                                                                                                                   |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `/opt/veilpost/.env`  | `COMPOSE_PROJECT_NAME`, `VPN_ACCESS_IP`, `VPN_ACCESS_PORT`; mode `0600`                                                                   |
-|                       | With a bound domain also `VPN_ACCESS_DOMAIN`, `VPN_ACCESS_PORT=443`, and `VPN_ACCESS_IP_PORT` (the IP port that `unbind-domain` restores) |
-| `compose.yaml`        | The stack, with both images pinned by digest                                                                                              |
-| `veilpost`            | The manager script                                                                                                                        |
-| `proxy-ca.crt`        | Public copy of the internal CA's root certificate, used by `veilpost` to check the console                                                |
-| `backend-data` volume | SQLite database and `master.key`                                                                                                          |
-| `proxy-data` volume   | The internal CA and the proxy's certificates                                                                                              |
+| Path or volume         | Content                                                                                                                                                                                                                                                                                                                                                           |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/opt/veilpost/.env`   | `COMPOSE_PROJECT_NAME`, `VPN_ACCESS_IP`, `VPN_ACCESS_PORT`, `VPN_DATABASE_SUBNET`; mode `0600`                                                                                                                                                                                                                                                                    |
+|                        | With a bound domain also `VPN_ACCESS_DOMAIN`, `VPN_ACCESS_PORT=443`, and `VPN_ACCESS_IP_PORT` (the IP port that `unbind-domain` restores)                                                                                                                                                                                                                         |
+| `compose.yaml`         | The stack, with every image pinned by digest                                                                                                                                                                                                                                                                                                                      |
+| `database-init.sh`     | Creates the database role and database when the `database-data` volume is empty; mode `0644`                                                                                                                                                                                                                                                                      |
+| `secrets/`             | Mode `0700`; holds `database-password` (the backend role's, which the backend reads and the database sets once) and `database-superuser-password` (the database superuser's, read only by the database). Both files are mode `0644`, so that the containers' users can read them through their bind mounts, while the `0700` directory keeps other host users out |
+| `database-hba.conf`    | The database's access rules, rewritten from `VPN_DATABASE_SUBNET` before each start and mounted read-only; mode `0644`, so that the database's user can read them (they hold no secret)                                                                                                                                                                           |
+| `veilpost`             | The manager script                                                                                                                                                                                                                                                                                                                                                |
+| `proxy-ca.crt`         | Public copy of the internal CA's root certificate, used by `veilpost` to check the console                                                                                                                                                                                                                                                                        |
+| `database-data` volume | The PostgreSQL database                                                                                                                                                                                                                                                                                                                                           |
+| `backend-data` volume  | `master.key`, which encrypts the secrets stored in the database                                                                                                                                                                                                                                                                                                   |
+| `proxy-data` volume    | The internal CA and the proxy's certificates                                                                                                                                                                                                                                                                                                                      |
 
-Back up the `backend-data` volume with the stack stopped (`veilpost stop`); the database and `master.key` belong together. Never run `docker compose down -v` on the installation: it deletes both volumes.
+The backend signs in to the database as `veilpost`, a role that owns the `veilpost` database and has no other privileges. The superuser `postgres` cannot sign in over the network; for recovery it is available only inside the container, with `docker compose exec database psql -U postgres` in `/opt/veilpost`. The superuser has its own password, which the backend never sees. The database loads its access rules from the read-only `database-hba.conf` at every start, so they never depend on the data volume, even after an interrupted first initialization. The passwords, the rules, and `database-init.sh` are mounted read-only and labeled for SELinux, so the stack also runs where SELinux is enforcing.
 
-The containers use the internal network `10.250.250.248/29`. If it collides with a network of the host, set `VPN_CONTROL_SUBNET`, `VPN_PROXY_ADDRESS`, and `VPN_BACKEND_ADDRESS` (both addresses inside the range) in `.env`, then run `docker compose down` in `/opt/veilpost` (never with `-v`) and `veilpost start`.
+Back up with the stack stopped (`veilpost stop`): the `database-data` and `backend-data` volumes and `secrets/` belong together, because the database's stored secrets can be decrypted only with `master.key`. Never run `docker compose down -v` on the installation: it deletes the volumes.
+
+The containers use the internal networks `10.250.250.248/29` (proxy and backend) and `10.250.250.240/29` (backend and database). If the first collides with a network of the host, set `VPN_CONTROL_SUBNET`, `VPN_PROXY_ADDRESS`, and `VPN_BACKEND_ADDRESS` (both addresses inside the range) in `.env`, then run `docker compose down` in `/opt/veilpost` (never with `-v`) and `veilpost start`. The database admits the backend only from the range in `VPN_DATABASE_SUBNET`. If that range collides, change it in `.env`, run `docker compose down` in `/opt/veilpost` (never with `-v`), and run `veilpost start`, which rewrites `database-hba.conf` to match.
 
 The backend makes outbound requests only for certificates (ACME and the DNS provider APIs). [Backend configuration and data](../app/backend/README.md)

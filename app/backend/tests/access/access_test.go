@@ -22,6 +22,7 @@ import (
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
 	"github.com/wheakerd/veilpost/app/backend/internal/certs"
 	"github.com/wheakerd/veilpost/app/backend/internal/config"
+	"github.com/wheakerd/veilpost/app/backend/tests/internal/testdb"
 )
 
 const password = "correct-password-for-access-tests"
@@ -81,11 +82,7 @@ func TestDomainIsCanonical(t *testing.T) {
 
 func TestCheckDomain(t *testing.T) {
 	ctx := context.Background()
-	authentication, err := auth.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer authentication.Close()
+	authentication := testdb.Service(t)
 	certService := certs.New(authentication, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	run := func(args ...string) (string, error) {
 		var out bytes.Buffer

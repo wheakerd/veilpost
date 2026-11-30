@@ -8,12 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/wheakerd/veilpost/app/backend/internal/auth"
 	"image/png"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -21,14 +22,21 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/pquerna/otp/totp"
+	"github.com/wheakerd/veilpost/app/backend/internal/auth"
+	"github.com/wheakerd/veilpost/app/backend/internal/database"
+	"github.com/wheakerd/veilpost/app/backend/tests/internal/testdb"
 )
 
 const testPassword = "correct-password-for-real-tests"
 
-func fixture(t *testing.T) (*auth.Service, *time.Time, string) {
+// fixture opens a store on a new database with one account. reopen opens
+// another store on the same database and data directory, as a second
+// process (such as admin-create) would; the caller closes it.
+func fixture(t *testing.T) (*auth.Service, *time.Time, func() (*auth.Service, error)) {
 	t.Helper()
 	dir := t.TempDir()
-	service, err := auth.Open(dir)
+	cfg := testdb.Create(t)
+	service, err := testdb.Auth(t, cfg, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +46,14 @@ func fixture(t *testing.T) (*auth.Service, *time.Time, string) {
 	if err := service.CreateUser(context.Background(), "test-user", testPassword); err != nil {
 		t.Fatal(err)
 	}
-	return service, &now, dir
+	reopen := func() (*auth.Service, error) {
+		db, err := database.Open(context.Background(), cfg, 30*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		return auth.Open(context.Background(), dir, db)
+	}
+	return service, &now, reopen
 }
 func expectCode(t *testing.T, err error, code string) {
 	t.Helper()
@@ -77,7 +92,7 @@ func setupMFA(t *testing.T, s *auth.Service, token string, now time.Time) (auth.
 }
 
 func TestSessionPersistsWithoutPlaintextSecrets(t *testing.T) {
-	s, now, dir := fixture(t)
+	s, now, reopen := fixture(t)
 	result := loginOK(t, s)
 	var password, storedToken string
 	if err := s.Database().QueryRow("SELECT password_hash FROM users").Scan(&password); err != nil {
@@ -93,7 +108,7 @@ func TestSessionPersistsWithoutPlaintextSecrets(t *testing.T) {
 		t.Fatal("raw session token was persisted")
 	}
 	s.Close()
-	reopened, err := auth.Open(dir)
+	reopened, err := reopen()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,14 +371,14 @@ func TestUnknownSessionDoesNotCreateRateLimitState(t *testing.T) {
 }
 
 func TestConcurrentAccountInitializationOnExistingDatabase(t *testing.T) {
-	_, _, directory := fixture(t)
+	_, _, reopen := fixture(t)
 	var wait sync.WaitGroup
 	failures := make(chan error, 4)
 	for i := range 4 {
 		wait.Add(1)
 		go func(index int) {
 			defer wait.Done()
-			service, err := auth.Open(directory)
+			service, err := reopen()
 			if err == nil {
 				defer service.Close()
 				err = service.CreateUser(context.Background(), fmt.Sprintf("parallel-%d", index), testPassword)
@@ -380,18 +395,17 @@ func TestConcurrentAccountInitializationOnExistingDatabase(t *testing.T) {
 	}
 }
 
-// A read-then-write transaction must not fail when another process commits
-// between its read and its write; deferred transactions would hit
-// SQLITE_BUSY_SNAPSHOT there instead of waiting on the busy timeout.
-func TestTransactionsWaitForWritersInOtherProcesses(t *testing.T) {
-	first, _, directory := fixture(t)
-	second, err := auth.Open(directory)
+// A serializable read-then-write transaction and a writer in another
+// process that touch different rows both commit.
+func TestTransactionsWithWritersInOtherProcesses(t *testing.T) {
+	first, _, reopen := fixture(t)
+	second, err := reopen()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer second.Close()
 	ctx := context.Background()
-	tx, err := first.Database().BeginTx(ctx, nil)
+	tx, err := first.Database().BeginTx(ctx, database.Serializable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +417,7 @@ func TestTransactionsWaitForWritersInOtherProcesses(t *testing.T) {
 	other := make(chan error, 1)
 	go func() { other <- second.CreateUser(ctx, "other-process", testPassword) }()
 	time.Sleep(200 * time.Millisecond)
-	if _, err = tx.ExecContext(ctx, "DELETE FROM attempts WHERE bucket=?", "none"); err != nil {
+	if _, err = tx.ExecContext(ctx, "DELETE FROM attempts WHERE bucket=$1", "none"); err != nil {
 		t.Fatal(err)
 	}
 	if err = tx.Commit(); err != nil {
@@ -587,39 +601,78 @@ func TestPruneRemovesOnlyExpiredState(t *testing.T) {
 	}
 }
 
-func TestVersionOneDatabaseMigratesToNodeSchema(t *testing.T) {
-	dir := t.TempDir()
-	service, err := auth.Open(dir)
+func TestSchemaVersionAndNewerSchemaRefused(t *testing.T) {
+	service, _, reopen := fixture(t)
+	var version, users int
+	service.Database().QueryRow("SELECT version FROM schema_version").Scan(&version)
+	if err := service.Database().QueryRow("SELECT count(*) FROM users").Scan(&users); err != nil || version != auth.SchemaVersion() || users != 1 {
+		t.Fatalf("schema: version %d, users %d, error %v", version, users, err)
+	}
+	// Opening again neither migrates nor loses data.
+	again, err := reopen()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := service.CreateUser(context.Background(), "test-user", testPassword); err != nil {
+	again.Close()
+	if _, err := service.Database().Exec("UPDATE schema_version SET version=99"); err != nil {
 		t.Fatal(err)
 	}
-	// Recreate the released version 1 layout: drop the node tables and version.
-	for _, statement := range []string{"DROP TABLE node_docker", "DROP TABLE agent_nonces", "DROP TABLE node_enrollments", "DROP TABLE nodes", "PRAGMA user_version=1"} {
-		if _, err := service.Database().Exec(statement); err != nil {
+	if newer, err := reopen(); err == nil {
+		newer.Close()
+		t.Fatal("newer schema accepted")
+	}
+}
+
+// Several processes starting on an empty database apply the schema once.
+func TestConcurrentFirstOpenMigratesOnce(t *testing.T) {
+	cfg, dir := testdb.Create(t), t.TempDir()
+	var wait sync.WaitGroup
+	failures := make(chan error, 6)
+	for range 6 {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			db, err := database.Open(context.Background(), cfg, 30*time.Second)
+			if err != nil {
+				failures <- err
+				return
+			}
+			service, err := auth.Open(context.Background(), dir, db)
+			if err == nil {
+				service.Close()
+			}
+			failures <- err
+		}()
+	}
+	wait.Wait()
+	close(failures)
+	for err := range failures {
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	service.Close()
-	service, err = auth.Open(dir)
+}
+
+// A database with a schema keeps its sealed secrets only with its own key,
+// so a missing master.key is an error, never a new key.
+func TestMissingKeyForExistingDatabaseIsRefused(t *testing.T) {
+	cfg, dir := testdb.Create(t), t.TempDir()
+	service, err := testdb.Auth(t, cfg, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var version, users, nodes int
-	service.Database().QueryRow("PRAGMA user_version").Scan(&version)
-	service.Database().QueryRow("SELECT count(*) FROM users").Scan(&users)
-	if err := service.Database().QueryRow("SELECT count(*) FROM nodes").Scan(&nodes); err != nil || version != auth.SchemaVersion() || users != 1 {
-		t.Fatalf("migration: version %d, users %d, nodes error %v", version, users, err)
-	}
-	if _, err := service.Database().Exec("PRAGMA user_version=99"); err != nil {
+	service.Close()
+	if err := os.Remove(filepath.Join(dir, "master.key")); err != nil {
 		t.Fatal(err)
 	}
-	service.Close()
-	if newer, err := auth.Open(dir); err == nil {
-		newer.Close()
-		t.Fatal("newer schema accepted")
+	if reopened, err := testdb.Auth(t, cfg, dir); err == nil || !strings.Contains(err.Error(), "encryption key missing") {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("missing key accepted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "master.key")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a new key was created for an existing database")
 	}
 }
 

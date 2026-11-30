@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/wheakerd/veilpost/app/backend/internal/database"
 )
 
 // First-run setup. While no account exists, a local operator with access to
@@ -29,26 +31,23 @@ type SetupToken struct {
 
 // IssueSetupToken stores a new setup token while no account exists.
 func (s *Service) IssueSetupToken(ctx context.Context) (SetupToken, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return SetupToken{}, err
-	}
-	defer tx.Rollback()
-	if complete, err := setupComplete(ctx, tx); err != nil || complete {
-		if err == nil {
-			err = ErrSetupComplete
+	return database.Transact(ctx, s.db, func(tx *sql.Tx) (SetupToken, error) {
+		if complete, err := setupComplete(ctx, tx); err != nil || complete {
+			if err == nil {
+				err = ErrSetupComplete
+			}
+			return SetupToken{}, err
 		}
-		return SetupToken{}, err
-	}
-	now := s.now()
-	if _, err = tx.ExecContext(ctx, "DELETE FROM setup_tokens WHERE expires_at<=?", now.UnixMilli()); err != nil {
-		return SetupToken{}, err
-	}
-	token := SetupToken{Token: randomToken(32), ExpiresAt: now.Add(SetupTokenLifetime)}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO setup_tokens(token_hash,expires_at) VALUES(?,?)", digest(token.Token), token.ExpiresAt.UnixMilli()); err != nil {
-		return SetupToken{}, err
-	}
-	return token, tx.Commit()
+		now := s.now()
+		if _, err := tx.ExecContext(ctx, "DELETE FROM setup_tokens WHERE expires_at<=$1", now); err != nil {
+			return SetupToken{}, err
+		}
+		token := SetupToken{Token: randomToken(32), ExpiresAt: now.Add(SetupTokenLifetime)}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO setup_tokens(token_hash,expires_at) VALUES($1,$2)", digest(token.Token), token.ExpiresAt); err != nil {
+			return SetupToken{}, err
+		}
+		return token, nil
+	})
 }
 
 // SetupComplete reports whether an account exists.
@@ -80,15 +79,15 @@ func (s *Service) validSetupToken(ctx context.Context, token string) (time.Time,
 	if len(token) != 43 {
 		return time.Time{}, failure("SETUP_TOKEN_INVALID", 403)
 	}
-	var expires int64
-	err := s.db.QueryRowContext(ctx, "SELECT expires_at FROM setup_tokens WHERE token_hash=? AND expires_at>?", digest(token), s.now().UnixMilli()).Scan(&expires)
+	var expires time.Time
+	err := s.db.QueryRowContext(ctx, "SELECT expires_at FROM setup_tokens WHERE token_hash=$1 AND expires_at>$2", digest(token), s.now()).Scan(&expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, failure("SETUP_TOKEN_INVALID", 403)
 	}
 	if err != nil {
 		return time.Time{}, err
 	}
-	return time.UnixMilli(expires).UTC(), nil
+	return expires.UTC(), nil
 }
 
 // CompleteSetup consumes a setup token, creates the first administrator and
@@ -110,34 +109,30 @@ func (s *Service) CompleteSetup(ctx context.Context, token, username, password, 
 		return Result{}, failure("WEAK_PASSWORD", 400)
 	}
 	hash := hashPassword(password)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Result{}, err
-	}
-	defer tx.Rollback()
-	if complete, err := setupComplete(ctx, tx); err != nil || complete {
-		if err == nil {
-			err = failure("SETUP_COMPLETE", 409)
+	// Serializable isolation makes the "no account yet" check and the token
+	// consumption hold against concurrent setups and admin-create: one of
+	// two racing transactions fails, is retried, and then sees the account.
+	return database.Transact(ctx, s.db, func(tx *sql.Tx) (Result, error) {
+		if complete, err := setupComplete(ctx, tx); err != nil || complete {
+			if err == nil {
+				err = failure("SETUP_COMPLETE", 409)
+			}
+			return Result{}, err
 		}
-		return Result{}, err
-	}
-	consumed, err := tx.ExecContext(ctx, "DELETE FROM setup_tokens WHERE token_hash=? AND expires_at>?", digest(token), s.now().UnixMilli())
-	if err != nil {
-		return Result{}, err
-	}
-	if count, _ := consumed.RowsAffected(); count != 1 {
-		return Result{}, failure("SETUP_TOKEN_INVALID", 403)
-	}
-	user := User{ID: randomToken(16), Username: username}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO users(id,username,password_hash) VALUES(?,?,?)", user.ID, user.Username, hash); err != nil {
-		return Result{}, err
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM setup_tokens"); err != nil {
-		return Result{}, err
-	}
-	result, err := s.issue(ctx, tx, user, "authenticated", old, false)
-	if err != nil {
-		return Result{}, err
-	}
-	return result, tx.Commit()
+		consumed, err := tx.ExecContext(ctx, "DELETE FROM setup_tokens WHERE token_hash=$1 AND expires_at>$2", digest(token), s.now())
+		if err != nil {
+			return Result{}, err
+		}
+		if count, _ := consumed.RowsAffected(); count != 1 {
+			return Result{}, failure("SETUP_TOKEN_INVALID", 403)
+		}
+		user := User{ID: randomToken(16), Username: username}
+		if _, err = tx.ExecContext(ctx, "INSERT INTO users(id,username,password_hash) VALUES($1,$2,$3)", user.ID, user.Username, hash); err != nil {
+			return Result{}, err
+		}
+		if _, err = tx.ExecContext(ctx, "DELETE FROM setup_tokens"); err != nil {
+			return Result{}, err
+		}
+		return s.issue(ctx, tx, user, "authenticated", old, false)
+	})
 }

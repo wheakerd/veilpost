@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/wheakerd/veilpost/app/backend/internal/nodes"
+	"github.com/wheakerd/veilpost/app/backend/tests/internal/testdb"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -39,11 +40,7 @@ type fixture struct {
 
 func newFixture(t *testing.T) fixture {
 	t.Helper()
-	service, err := auth.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { service.Close() })
+	service := testdb.Service(t)
 	if err := service.CreateUser(context.Background(), "node-admin", testPassword); err != nil {
 		t.Fatal(err)
 	}
@@ -168,10 +165,10 @@ func TestCreateStoresOnlyTokenHashAndRequiresPassword(t *testing.T) {
 	}
 	var stored int
 	db := f.auth.Database()
-	if err := db.QueryRow("SELECT count(*) FROM node_enrollments WHERE token_hash=?", auth.Digest(enrollment.Token)).Scan(&stored); err != nil || stored != 1 {
+	if err := db.QueryRow("SELECT count(*) FROM node_enrollments WHERE token_hash=$1", auth.Digest(enrollment.Token)).Scan(&stored); err != nil || stored != 1 {
 		t.Fatalf("token hash not stored: %v %d", err, stored)
 	}
-	if err := db.QueryRow("SELECT count(*) FROM node_enrollments WHERE token_hash=?", enrollment.Token).Scan(&stored); err != nil || stored != 0 {
+	if err := db.QueryRow("SELECT count(*) FROM node_enrollments WHERE token_hash=$1", enrollment.Token).Scan(&stored); err != nil || stored != 0 {
 		t.Fatal("plaintext token stored")
 	}
 	list, err := f.nodes.List(ctx, f.session)
@@ -539,11 +536,11 @@ func TestPruneRemovesExpiredEnrollmentsAndNonces(t *testing.T) {
 	}
 	db := f.auth.Database()
 	var count int
-	db.QueryRow("SELECT count(*) FROM node_enrollments WHERE token_hash=?", auth.Digest(old.Token)).Scan(&count)
+	db.QueryRow("SELECT count(*) FROM node_enrollments WHERE token_hash=$1", auth.Digest(old.Token)).Scan(&count)
 	if count != 0 {
 		t.Fatal("expired enrollment kept")
 	}
-	db.QueryRow("SELECT count(*) FROM node_enrollments WHERE token_hash=?", auth.Digest(fresh.Token)).Scan(&count)
+	db.QueryRow("SELECT count(*) FROM node_enrollments WHERE token_hash=$1", auth.Digest(fresh.Token)).Scan(&count)
 	if count != 1 {
 		t.Fatal("valid enrollment pruned")
 	}

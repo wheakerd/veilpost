@@ -60,6 +60,14 @@ func serveFixture(mode string) error {
 	handler.HandleFunc("/api/health", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"status":"ok","service":"veilpost"}`)
 	})
+	handler.HandleFunc("/api/ready", func(w http.ResponseWriter, _ *http.Request) {
+		if mode == "unready" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"status":"unavailable"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"status":"ready"}`)
+	})
 	return http.Serve(listener, handler)
 }
 
@@ -67,6 +75,34 @@ type fixture struct {
 	server    *devserver.Server
 	output    *bytes.Buffer
 	stateFile string
+	database  *fakeDatabase
+}
+
+// fakeDatabase stands in for the PostgreSQL container: it records the
+// lifecycle and hands the backend fixed settings.
+type fakeDatabase struct {
+	starts, stops int
+	running       bool
+}
+
+func (d *fakeDatabase) Start(context.Context) ([]string, bool, error) {
+	d.starts++
+	started := !d.running
+	d.running = true
+	return []string{"VPN_DATABASE_HOST=127.0.0.1", "VPN_DATABASE_PORT=5999"}, started, nil
+}
+
+func (d *fakeDatabase) Stop() error {
+	d.stops++
+	d.running = false
+	return nil
+}
+
+func (d *fakeDatabase) Status(context.Context) (string, bool) {
+	if d.running {
+		return "database: RUNNING (fake)", true
+	}
+	return "database: STOPPED (fake)", false
 }
 
 func newFixture(t *testing.T, mode string) fixture {
@@ -92,12 +128,14 @@ func newFixture(t *testing.T, mode string) fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	database := &fakeDatabase{}
+	server.SetDatabase(database)
 	t.Cleanup(func() {
 		if _, err := server.Run(context.Background(), "stop", nil); err != nil {
 			t.Errorf("stop fixture: %v", err)
 		}
 	})
-	return fixture{server, output, filepath.Join(root, ".runtime/backend-dev/process.json")}
+	return fixture{server, output, filepath.Join(root, ".runtime/backend-dev/process.json"), database}
 }
 
 type record struct {
@@ -174,6 +212,10 @@ func TestBackendLifecycleAndLegacyRecord(t *testing.T) {
 	}
 	f.run(t, "stop", true)
 	f.run(t, "status", false)
+	// The database starts with the backend, and stopping keeps its data.
+	if f.database.starts != 2 || f.database.running || f.database.stops < 2 {
+		t.Fatalf("database lifecycle: %+v", *f.database)
+	}
 }
 
 func TestStaleProcessRecordLeavesBackendRunning(t *testing.T) {
@@ -260,5 +302,23 @@ func (f fixture) runStatusWithoutLock(t *testing.T) {
 	_, err := f.server.Run(ctx, "status", nil)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("backend lock released before frontend finished: %v", err)
+	}
+}
+
+// A backend that never becomes ready (its database unreachable) fails the
+// start, and the database container that this start created is removed.
+func TestUnreadyBackendRollsBackTheDatabaseItStarted(t *testing.T) {
+	f := newFixture(t, "unready")
+	f.server.SetReadyTimeout(2 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	if _, err := f.server.Run(ctx, "start", nil); err == nil {
+		t.Fatalf("an unready backend started; output:\n%s", f.output)
+	}
+	if f.database.starts != 1 || f.database.stops != 1 || f.database.running {
+		t.Fatalf("database lifecycle after a failed start: %+v", *f.database)
+	}
+	if _, err := os.Stat(f.stateFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed startup left a process record: %v", err)
 	}
 }

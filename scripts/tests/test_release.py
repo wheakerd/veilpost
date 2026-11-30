@@ -144,10 +144,11 @@ class ReleaseTests(unittest.TestCase):
         bundle = stage / names[1]
         with tarfile.open(bundle) as tar:
             members = {member.name: member for member in tar.getmembers()}
-            self.assertEqual(sorted(members), ['README.md', 'compose.yaml', 'install.sh', 'veilpost'])
+            self.assertEqual(sorted(members), ['README.md', 'compose.yaml', 'database-init.sh', 'install.sh', 'veilpost'])
             self.assertEqual(members['veilpost'].mode, 0o755)
             self.assertEqual(members['install.sh'].mode, 0o755)
             self.assertEqual(members['compose.yaml'].mode, 0o644)
+            self.assertEqual(members['database-init.sh'].mode, 0o644)
             compose = tar.extractfile('compose.yaml').read().decode()
             inner = tar.extractfile('install.sh').read().decode()
         self.assertIn(f"{self.images[0]['repository']}@{self.images[0]['digest']}", compose)

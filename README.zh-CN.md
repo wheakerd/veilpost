@@ -78,7 +78,7 @@ make start
 
 前端修改通过热更新生效。运行 `FRONTEND_PORT=0 make start` 可选用一个空闲的宿主机端口。需要手动打开浏览器时，用 `OPEN_BROWSER=false make start` 启动；`SETUP_WAIT=false make start` 不等待初始化即返回。首次启动时选择的控制台 IP 保存在 `.runtime/dev-access.env` 中，`VPN_ACCESS_IP=<地址> make start` 可修改它。控制台只响应该地址和端口。开发环境使用明文 HTTP，因此只应在可信网络中使用非回环地址。
 
-Compose 将后端数据保存在 `auth-data` 卷中。先停止服务，再备份整个卷，一并保存 `auth.sqlite` 和 `master.key`。
+Compose 把控制台数据保存在 PostgreSQL 的 `database-data` 卷中；后端从 `auth-data` 卷读取 `master.key`。数据库密码位于 `.runtime/compose/veilpost-dev/`。先停止服务，再一并备份两个卷和该目录。
 
 ### 恢复管理员登录
 
@@ -89,7 +89,7 @@ Compose 将后端数据保存在 `auth-data` 卷中。先停止服务，再备�
 
 ## 开发与打包
 
-本地检查需要仓库指定版本的 Go、Node、Bun，以及 C 编译器。安装依赖和 Playwright Chromium 后运行检查。
+本地检查需要仓库指定版本的 Go、Node、Bun、C 编译器，以及为测试运行一次性 PostgreSQL 的 Docker。安装依赖和 Playwright Chromium 后运行检查。
 
 ```bash
 make install
@@ -99,7 +99,7 @@ make check
 
 要用已安装的 Chrome 运行浏览器测试，可执行 `PLAYWRIGHT_CHANNEL=chrome make check`。
 
-安装依赖后，可用 `make native-start` 和 `make native-stop` 启停原生调试环境。原生模式使用独立的数据目录。切换模式前先停止当前环境，释放前端默认端口 3000。
+安装依赖后，可用 `make native-start` 和 `make native-stop` 启停原生调试环境。原生模式使用独立的数据目录，并运行自己的 PostgreSQL 容器 `veilpost-native-database`。切换模式前先停止当前环境，释放前端默认端口 3000。
 
 运行 `make build` 生成前端静态文件以及 `veilpost-api` 和 `veilpost-agent` 二进制文件。`make release VERSION=v0.1.0` 为 Linux `amd64` 和 `arm64` 构建后端与代理镜像、安装脚本与部署包，以及节点代理归档，连同校验和输出到 `dist/releases/v0.1.0/` 和 `dist/images/v0.1.0/`。推送版本标签会触发 GitHub Actions 发布工作流：运行 CI，把镜像发布到 GitHub Container Registry，然后发布版本。
 

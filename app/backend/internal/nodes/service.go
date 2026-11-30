@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
+	"github.com/wheakerd/veilpost/app/backend/internal/database"
 )
 
 const (
@@ -103,13 +104,17 @@ func digest(value string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func timestamp(ms int64) string { return time.UnixMilli(ms).UTC().Format(time.RFC3339Nano) }
+// timestamp renders a stored time for the API: UTC, RFC 3339, at most
+// millisecond precision.
+func timestamp(t time.Time) string {
+	return t.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
+}
 
-func optionalTimestamp(value sql.NullInt64) *string {
+func optionalTimestamp(value sql.NullTime) *string {
 	if !value.Valid {
 		return nil
 	}
-	text := timestamp(value.Int64)
+	text := timestamp(value.Time)
 	return &text
 }
 
@@ -128,7 +133,7 @@ func validName(name string) (string, bool) {
 }
 
 const nodeColumns = `n.id,n.name,n.status,n.agent_version,n.created_at,n.enrolled_at,n.revoked_at,n.last_seen_at,
- (SELECT max(e.expires_at) FROM node_enrollments e WHERE e.node_id=n.id AND e.used_at IS NULL AND e.expires_at>?),
+ (SELECT max(e.expires_at) FROM node_enrollments e WHERE e.node_id=n.id AND e.used_at IS NULL AND e.expires_at>$1),
  d.sources,d.job_id,d.job_source,d.job_status,d.job_at,d.job_error`
 
 const nodeTables = " FROM nodes n LEFT JOIN node_docker d ON d.node_id=n.id"
@@ -138,8 +143,8 @@ type scanner interface{ Scan(...any) error }
 func (s *Service) scanNode(row scanner) (Node, error) {
 	var node Node
 	var version sql.NullString
-	var created int64
-	var enrolled, revoked, seen, enrollment sql.NullInt64
+	var created time.Time
+	var enrolled, revoked, seen, enrollment sql.NullTime
 	var docker dockerRow
 	if err := row.Scan(&node.ID, &node.Name, &node.Status, &version, &created, &enrolled, &revoked, &seen, &enrollment,
 		&docker.sources, &docker.id, &docker.source, &docker.status, &docker.updated, &docker.failure); err != nil {
@@ -155,7 +160,7 @@ func (s *Service) scanNode(row scanner) (Node, error) {
 	if node.Status == "pending" {
 		node.EnrollmentExpiresAt = optionalTimestamp(enrollment)
 	}
-	node.Online = node.Status == "active" && seen.Valid && s.now().UnixMilli()-seen.Int64 <= OnlineWindow.Milliseconds()
+	node.Online = node.Status == "active" && seen.Valid && s.now().Sub(seen.Time) <= OnlineWindow
 	var err error
 	node.Docker, err = docker.view(s.now())
 	if err != nil {
@@ -170,7 +175,7 @@ func (s *Service) List(ctx context.Context, session string) ([]Node, error) {
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx, "SELECT "+nodeColumns+nodeTables+`
- ORDER BY CASE n.status WHEN 'revoked' THEN 1 ELSE 0 END, n.created_at DESC, n.id`, s.now().UnixMilli())
+ ORDER BY CASE n.status WHEN 'revoked' THEN 1 ELSE 0 END, n.created_at DESC, n.id`, s.now())
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +192,7 @@ func (s *Service) List(ctx context.Context, session string) ([]Node, error) {
 }
 
 func (s *Service) node(ctx context.Context, id string) (Node, error) {
-	return s.scanNode(s.db.QueryRowContext(ctx, "SELECT "+nodeColumns+nodeTables+" WHERE n.id=?", s.now().UnixMilli(), id))
+	return s.scanNode(s.db.QueryRowContext(ctx, "SELECT "+nodeColumns+nodeTables+" WHERE n.id=$2", s.now(), id))
 }
 
 // Create adds a pending node after the current password is re-entered and
@@ -204,92 +209,87 @@ func (s *Service) Create(ctx context.Context, session, name, password string) (N
 		return Node{}, Enrollment{}, err
 	}
 	id := randomToken(16)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Node{}, Enrollment{}, err
-	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, "INSERT INTO nodes(id,name,status,created_at) VALUES(?,?,'pending',?)", id, name, s.now().UnixMilli()); err != nil {
-		return Node{}, Enrollment{}, err
-	}
-	return s.issueEnrollment(ctx, tx, id)
+	enrollment, err := database.Transact(ctx, s.db, func(tx *sql.Tx) (Enrollment, error) {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO nodes(id,name,status,created_at) VALUES($1,$2,'pending',$3)", id, name, s.now()); err != nil {
+			return Enrollment{}, err
+		}
+		return s.issueEnrollment(ctx, tx, id)
+	})
+	return s.enrolled(ctx, id, enrollment, err)
 }
 
-// issueEnrollment stores the hash of a new one-time token for a pending node,
-// commits tx and returns the token once.
-func (s *Service) issueEnrollment(ctx context.Context, tx *sql.Tx, id string) (Node, Enrollment, error) {
+// issueEnrollment stores the hash of a new one-time token for a pending node
+// in tx and returns the token, which the caller hands out once after commit.
+func (s *Service) issueEnrollment(ctx context.Context, tx *sql.Tx, id string) (Enrollment, error) {
 	token := randomToken(32)
 	expires := s.now().Add(EnrollmentLifetime)
-	if _, err := tx.ExecContext(ctx, "INSERT INTO node_enrollments(token_hash,node_id,expires_at) VALUES(?,?,?)", digest(token), id, expires.UnixMilli()); err != nil {
-		return Node{}, Enrollment{}, err
+	if _, err := tx.ExecContext(ctx, "INSERT INTO node_enrollments(token_hash,node_id,expires_at) VALUES($1,$2,$3)", digest(token), id, expires); err != nil {
+		return Enrollment{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	return Enrollment{Token: token, ExpiresAt: timestamp(expires)}, nil
+}
+
+// enrolled reads the node after a committed enrollment.
+func (s *Service) enrolled(ctx context.Context, id string, enrollment Enrollment, err error) (Node, Enrollment, error) {
+	if err != nil {
 		return Node{}, Enrollment{}, err
 	}
 	node, err := s.node(ctx, id)
 	if err != nil {
 		return Node{}, Enrollment{}, err
 	}
-	return node, Enrollment{Token: token, ExpiresAt: timestamp(expires.UnixMilli())}, nil
+	return node, enrollment, nil
 }
 
-// confirmedStatus re-checks the password, then opens a transaction and reads
-// the node's status inside it.
-func (s *Service) confirmedStatus(ctx context.Context, session, id, password string) (*sql.Tx, string, error) {
+// confirmed re-checks the password, then runs fn in a serializable
+// transaction with the node's status read inside it.
+func confirmed[T any](ctx context.Context, s *Service, session, id, password string, fn func(tx *sql.Tx, status string) (T, error)) (T, error) {
+	var zero T
 	if _, err := s.auth.ConfirmPassword(ctx, session, password); err != nil {
-		return nil, "", err
+		return zero, err
 	}
 	if !nodeIDPattern.MatchString(id) {
-		return nil, "", auth.Failure("NODE_NOT_FOUND", 404)
+		return zero, auth.Failure("NODE_NOT_FOUND", 404)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	var status string
-	if err = tx.QueryRowContext(ctx, "SELECT status FROM nodes WHERE id=?", id).Scan(&status); err != nil {
-		tx.Rollback()
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, "", auth.Failure("NODE_NOT_FOUND", 404)
+	return database.Transact(ctx, s.db, func(tx *sql.Tx) (T, error) {
+		var status string
+		if err := tx.QueryRowContext(ctx, "SELECT status FROM nodes WHERE id=$1", id).Scan(&status); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return zero, auth.Failure("NODE_NOT_FOUND", 404)
+			}
+			return zero, err
 		}
-		return nil, "", err
-	}
-	return tx, status, nil
+		return fn(tx, status)
+	})
 }
 
 // Reissue replaces the enrollment token of a node that has not enrolled yet,
 // for example after the previous token expired. Older unused tokens stop
 // working at once.
 func (s *Service) Reissue(ctx context.Context, session, id, password string) (Node, Enrollment, error) {
-	tx, status, err := s.confirmedStatus(ctx, session, id, password)
-	if err != nil {
-		return Node{}, Enrollment{}, err
-	}
-	defer tx.Rollback()
-	if status != "pending" {
-		return Node{}, Enrollment{}, auth.Failure("NODE_NOT_PENDING", 409)
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM node_enrollments WHERE node_id=?", id); err != nil {
-		return Node{}, Enrollment{}, err
-	}
-	return s.issueEnrollment(ctx, tx, id)
+	enrollment, err := confirmed(ctx, s, session, id, password, func(tx *sql.Tx, status string) (Enrollment, error) {
+		if status != "pending" {
+			return Enrollment{}, auth.Failure("NODE_NOT_PENDING", 409)
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM node_enrollments WHERE node_id=$1", id); err != nil {
+			return Enrollment{}, err
+		}
+		return s.issueEnrollment(ctx, tx, id)
+	})
+	return s.enrolled(ctx, id, enrollment, err)
 }
 
 // Delete removes a revoked node and, through foreign keys, its enrollment
 // and nonce records. Active and pending nodes must be revoked first.
 func (s *Service) Delete(ctx context.Context, session, id, password string) error {
-	tx, status, err := s.confirmedStatus(ctx, session, id, password)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if status != "revoked" {
-		return auth.Failure("NODE_NOT_REVOKED", 409)
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM nodes WHERE id=?", id); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := confirmed(ctx, s, session, id, password, func(tx *sql.Tx, status string) (struct{}, error) {
+		if status != "revoked" {
+			return struct{}{}, auth.Failure("NODE_NOT_REVOKED", 409)
+		}
+		_, err := tx.ExecContext(ctx, "DELETE FROM nodes WHERE id=$1", id)
+		return struct{}{}, err
+	})
+	return err
 }
 
 // Revoke permanently disables a node after the current password is
@@ -297,22 +297,20 @@ func (s *Service) Delete(ctx context.Context, session, id, password string) erro
 // are deleted and waiting long polls are answered with NODE_REVOKED.
 // Rejoining requires a new node and a new enrollment token.
 func (s *Service) Revoke(ctx context.Context, session, id, password string) (Node, error) {
-	tx, status, err := s.confirmedStatus(ctx, session, id, password)
+	_, err := confirmed(ctx, s, session, id, password, func(tx *sql.Tx, status string) (struct{}, error) {
+		if status != "revoked" {
+			if _, err := tx.ExecContext(ctx, "UPDATE nodes SET status='revoked',revoked_at=$1 WHERE id=$2", s.now(), id); err != nil {
+				return struct{}{}, err
+			}
+		}
+		for _, statement := range []string{"DELETE FROM node_enrollments WHERE node_id=$1", "DELETE FROM agent_nonces WHERE node_id=$1"} {
+			if _, err := tx.ExecContext(ctx, statement, id); err != nil {
+				return struct{}{}, err
+			}
+		}
+		return struct{}{}, nil
+	})
 	if err != nil {
-		return Node{}, err
-	}
-	defer tx.Rollback()
-	if status != "revoked" {
-		if _, err = tx.ExecContext(ctx, "UPDATE nodes SET status='revoked',revoked_at=? WHERE id=?", s.now().UnixMilli(), id); err != nil {
-			return Node{}, err
-		}
-	}
-	for _, statement := range []string{"DELETE FROM node_enrollments WHERE node_id=?", "DELETE FROM agent_nonces WHERE node_id=?"} {
-		if _, err = tx.ExecContext(ctx, statement, id); err != nil {
-			return Node{}, err
-		}
-	}
-	if err = tx.Commit(); err != nil {
 		return Node{}, err
 	}
 	s.notify(id)
@@ -349,44 +347,48 @@ func (s *Service) Enroll(ctx context.Context, clientIP string, input EnrollReque
 	if !ed25519.Verify(ed25519.PublicKey(key), EnrollMessage(input.Token, input.PublicKey), proof) {
 		return EnrollResult{}, auth.Failure("REQUEST_FAILED", 400)
 	}
-	now := s.now().UnixMilli()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return EnrollResult{}, err
-	}
-	defer tx.Rollback()
-	var result EnrollResult
-	err = tx.QueryRowContext(ctx, `SELECT n.id,n.name FROM node_enrollments e JOIN nodes n ON n.id=e.node_id
- WHERE e.token_hash=? AND e.used_at IS NULL AND e.expires_at>? AND n.status='pending'`, digest(input.Token), now).Scan(&result.NodeID, &result.Name)
-	if errors.Is(err, sql.ErrNoRows) {
-		return EnrollResult{}, auth.Failure("INVALID_ENROLLMENT", 401)
-	}
-	if err != nil {
-		return EnrollResult{}, err
-	}
-	var reused int
-	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM nodes WHERE public_key=?", key).Scan(&reused); err != nil {
-		return EnrollResult{}, err
-	}
-	if reused != 0 {
-		return EnrollResult{}, auth.Failure("KEY_IN_USE", 409)
-	}
-	if _, err = tx.ExecContext(ctx, "UPDATE node_enrollments SET used_at=? WHERE token_hash=? AND used_at IS NULL", now, digest(input.Token)); err != nil {
-		return EnrollResult{}, err
-	}
-	// Other unused tokens of this node become useless once it is bound.
-	if _, err = tx.ExecContext(ctx, "DELETE FROM node_enrollments WHERE node_id=? AND used_at IS NULL", result.NodeID); err != nil {
-		return EnrollResult{}, err
-	}
-	update, err := tx.ExecContext(ctx, "UPDATE nodes SET status='active',public_key=?,agent_version=?,enrolled_at=? WHERE id=? AND status='pending'",
-		key, input.AgentVersion, now, result.NodeID)
-	if err != nil {
-		return EnrollResult{}, err
-	}
-	if count, _ := update.RowsAffected(); count != 1 {
-		return EnrollResult{}, auth.Failure("INVALID_ENROLLMENT", 401)
-	}
-	return result, tx.Commit()
+	return database.Transact(ctx, s.db, func(tx *sql.Tx) (EnrollResult, error) {
+		now := s.now()
+		var result EnrollResult
+		err := tx.QueryRowContext(ctx, `SELECT n.id,n.name FROM node_enrollments e JOIN nodes n ON n.id=e.node_id
+ WHERE e.token_hash=$1 AND e.used_at IS NULL AND e.expires_at>$2 AND n.status='pending'`, digest(input.Token), now).Scan(&result.NodeID, &result.Name)
+		if errors.Is(err, sql.ErrNoRows) {
+			return EnrollResult{}, auth.Failure("INVALID_ENROLLMENT", 401)
+		}
+		if err != nil {
+			return EnrollResult{}, err
+		}
+		var reused bool
+		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM nodes WHERE public_key=$1)", key).Scan(&reused); err != nil {
+			return EnrollResult{}, err
+		}
+		if reused {
+			return EnrollResult{}, auth.Failure("KEY_IN_USE", 409)
+		}
+		used, err := tx.ExecContext(ctx, "UPDATE node_enrollments SET used_at=$1 WHERE token_hash=$2 AND used_at IS NULL", now, digest(input.Token))
+		if err != nil {
+			return EnrollResult{}, err
+		}
+		if count, _ := used.RowsAffected(); count != 1 {
+			return EnrollResult{}, auth.Failure("INVALID_ENROLLMENT", 401)
+		}
+		// Other unused tokens of this node become useless once it is bound.
+		if _, err = tx.ExecContext(ctx, "DELETE FROM node_enrollments WHERE node_id=$1 AND used_at IS NULL", result.NodeID); err != nil {
+			return EnrollResult{}, err
+		}
+		update, err := tx.ExecContext(ctx, "UPDATE nodes SET status='active',public_key=$1,agent_version=$2,enrolled_at=$3 WHERE id=$4 AND status='pending'",
+			key, input.AgentVersion, now, result.NodeID)
+		if database.UniqueViolation(err) {
+			return EnrollResult{}, auth.Failure("KEY_IN_USE", 409)
+		}
+		if err != nil {
+			return EnrollResult{}, err
+		}
+		if count, _ := update.RowsAffected(); count != 1 {
+			return EnrollResult{}, auth.Failure("INVALID_ENROLLMENT", 401)
+		}
+		return result, nil
+	})
 }
 
 // SignedRequest holds the authentication headers and body of an agent call.
@@ -420,7 +422,7 @@ func (s *Service) Authenticate(ctx context.Context, request SignedRequest) (stri
 	}
 	var status string
 	var key []byte
-	err = s.db.QueryRowContext(ctx, "SELECT status,public_key FROM nodes WHERE id=?", request.NodeID).Scan(&status, &key)
+	err = s.db.QueryRowContext(ctx, "SELECT status,public_key FROM nodes WHERE id=$1", request.NodeID).Scan(&status, &key)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && len(key) != ed25519.PublicKeySize) {
 		return "", unauthorized
 	}
@@ -435,8 +437,10 @@ func (s *Service) Authenticate(ctx context.Context, request SignedRequest) (stri
 		return "", auth.Failure("NODE_REVOKED", 403)
 	}
 	// The nonce must be remembered until its timestamp leaves the accepted window.
-	expires := signed.Add(ClockSkew + time.Second).UnixMilli()
-	result, err := s.db.ExecContext(ctx, "INSERT INTO agent_nonces(node_id,nonce,expires_at) VALUES(?,?,?) ON CONFLICT DO NOTHING", request.NodeID, request.Nonce, expires)
+	// The primary key makes the insert atomic: of two concurrent requests
+	// with the same nonce, exactly one inserts a row.
+	expires := signed.Add(ClockSkew + time.Second)
+	result, err := s.db.ExecContext(ctx, "INSERT INTO agent_nonces(node_id,nonce,expires_at) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", request.NodeID, request.Nonce, expires)
 	if err != nil {
 		return "", err
 	}
@@ -461,8 +465,8 @@ func (s *Service) poll(ctx context.Context, nodeID, agentVersion string, configV
 	// Subscribe before reading state so a change in between is not missed.
 	changed := s.wait(nodeID)
 	var current int64
-	err := s.db.QueryRowContext(ctx, "UPDATE nodes SET last_seen_at=?,agent_version=? WHERE id=? AND status='active' RETURNING config_version",
-		s.now().UnixMilli(), agentVersion, nodeID).Scan(&current)
+	err := s.db.QueryRowContext(ctx, "UPDATE nodes SET last_seen_at=$1,agent_version=$2 WHERE id=$3 AND status='active' RETURNING config_version",
+		s.now(), agentVersion, nodeID).Scan(&current)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PollResult{}, auth.Failure("NODE_REVOKED", 403)
 	}
@@ -487,7 +491,7 @@ func (s *Service) poll(ctx context.Context, nodeID, agentVersion string, configV
 		return PollResult{}, ctx.Err()
 	}
 	var status string
-	if err = s.db.QueryRowContext(ctx, "SELECT status,config_version FROM nodes WHERE id=?", nodeID).Scan(&status, &current); err != nil {
+	if err = s.db.QueryRowContext(ctx, "SELECT status,config_version FROM nodes WHERE id=$1", nodeID).Scan(&status, &current); err != nil {
 		return PollResult{}, err
 	}
 	if status != "active" {

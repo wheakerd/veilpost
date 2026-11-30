@@ -109,7 +109,7 @@ func TestServedCertificateSelection(t *testing.T) {
 		t.Fatalf("latest update: %s", id)
 	}
 	db := f.auth.Database()
-	db.Exec("UPDATE certificates SET updated_at=? WHERE id IN (?,?)", now.UnixMilli(), tie.ID, wildcard.ID)
+	db.Exec("UPDATE certificates SET updated_at=$1 WHERE id IN ($2,$3)", now, tie.ID, wildcard.ID)
 	want := min(tie.ID, wildcard.ID)
 	if id := served(t, f, "console.example.com"); id != want {
 		t.Fatalf("smallest ID: %s, want %s", id, want)
@@ -121,8 +121,8 @@ func TestServedCertificateSelection(t *testing.T) {
 	}
 	// A key that does not match its chain is never served.
 	f.advance(-91 * day)
-	db.Exec("UPDATE certificates SET status='failed' WHERE id IN (?,?)", tie.ID, wildcard.ID)
-	db.Exec("UPDATE certificates SET private_key=(SELECT private_key FROM certificates WHERE id=?) WHERE id=?", wildcard.ID, short.ID)
+	db.Exec("UPDATE certificates SET status='failed' WHERE id IN ($1,$2)", tie.ID, wildcard.ID)
+	db.Exec("UPDATE certificates SET private_key=(SELECT private_key FROM certificates WHERE id=$1) WHERE id=$2", wildcard.ID, short.ID)
 	if id := served(t, f, "console.example.com"); id != "" {
 		t.Fatalf("a key sealed for another record must not be served: %s", id)
 	}
@@ -192,7 +192,7 @@ func TestServedCertificateKeyStaysSealed(t *testing.T) {
 		t.Fatalf("served: %+v %v", result, err)
 	}
 	var stored []byte
-	f.auth.Database().QueryRow("SELECT private_key FROM certificates WHERE id=?", certificate.ID).Scan(&stored)
+	f.auth.Database().QueryRow("SELECT private_key FROM certificates WHERE id=$1", certificate.ID).Scan(&stored)
 	if strings.Contains(string(stored), "PRIVATE KEY") {
 		t.Fatal("the key is stored sealed")
 	}

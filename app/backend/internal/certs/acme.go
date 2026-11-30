@@ -175,7 +175,7 @@ type job struct {
 	accountID  string
 	credential string
 	issued     bool
-	notAfter   sql.NullInt64
+	notAfter   sql.NullTime
 	failures   int
 }
 
@@ -186,7 +186,7 @@ func (s *Service) issue(ctx context.Context, id string) {
 	var domains string
 	var pem sql.NullString
 	err := s.db.QueryRowContext(ctx, `SELECT domains,ca_directory,acme_account_id,dns_credential_id,certificate_pem,not_after,failures
- FROM certificates WHERE id=?`, id).Scan(&domains, &j.directory, &j.accountID, &j.credential, &pem, &j.notAfter, &j.failures)
+ FROM certificates WHERE id=$1`, id).Scan(&domains, &j.directory, &j.accountID, &j.credential, &pem, &j.notAfter, &j.failures)
 	if err != nil {
 		if ctx.Err() == nil && !errors.Is(err, sql.ErrNoRows) {
 			s.logger.Error("certificate issuance failed", "category", errIssuance)
@@ -214,7 +214,7 @@ func (s *Service) issue(ctx context.Context, id string) {
 func (s *Service) obtain(ctx context.Context, id string, j job) (*certificate.Resource, crypto.PrivateKey, *issueFailure) {
 	var credentialProvider string
 	var sealedSecrets []byte
-	if err := s.db.QueryRowContext(ctx, "SELECT provider,secrets FROM dns_credentials WHERE id=?", j.credential).Scan(&credentialProvider, &sealedSecrets); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT provider,secrets FROM dns_credentials WHERE id=$1", j.credential).Scan(&credentialProvider, &sealedSecrets); err != nil {
 		return nil, nil, &issueFailure{code: errCredentialUnavailable}
 	}
 	secrets, err := s.openSecrets(j.credential, sealedSecrets)
@@ -282,7 +282,7 @@ func (s *Service) account(ctx context.Context, id string) (*acmeUser, error) {
 	var email string
 	var sealedKey []byte
 	var accountURL sql.NullString
-	if err := s.db.QueryRowContext(ctx, "SELECT email,private_key,account_url FROM acme_accounts WHERE id=?", id).Scan(&email, &sealedKey, &accountURL); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT email,private_key,account_url FROM acme_accounts WHERE id=$1", id).Scan(&email, &sealedKey, &accountURL); err != nil {
 		return nil, err
 	}
 	plain, err := s.auth.Unseal(accountKeyPurpose(id), sealedKey)
@@ -304,7 +304,7 @@ func (s *Service) account(ctx context.Context, id string) (*acmeUser, error) {
 // administrator's behalf, then stores its URL and forgets the EAB key.
 func (s *Service) register(ctx context.Context, client *lego.Client, user *acmeUser, id string) *issueFailure {
 	var sealedEAB []byte
-	if err := s.db.QueryRowContext(ctx, "SELECT eab FROM acme_accounts WHERE id=?", id).Scan(&sealedEAB); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT eab FROM acme_accounts WHERE id=$1", id).Scan(&sealedEAB); err != nil {
 		return &issueFailure{code: errIssuance}
 	}
 	var resource *registration.Resource
@@ -335,7 +335,7 @@ func (s *Service) register(ctx context.Context, client *lego.Client, user *acmeU
 		return &issueFailure{code: errACMEAccount}
 	}
 	user.registration = resource
-	if _, err := s.db.ExecContext(ctx, "UPDATE acme_accounts SET account_url=?,eab=NULL WHERE id=?", resource.URI, id); err != nil {
+	if _, err := s.db.ExecContext(ctx, "UPDATE acme_accounts SET account_url=$1,eab=NULL WHERE id=$2", resource.URI, id); err != nil {
 		return &issueFailure{code: errIssuance}
 	}
 	return nil
@@ -374,10 +374,10 @@ func (s *Service) recordSuccess(ctx context.Context, id string, resource *certif
 		status = "expired"
 	}
 	// A certificate deleted while the job ran stays deleted.
-	_, err = s.db.ExecContext(ctx, `UPDATE certificates SET status=?,issuer=?,not_before=?,not_after=?,certificate_pem=?,private_key=?,
- last_error=NULL,last_error_detail=NULL,last_error_at=NULL,failures=0,renew_at=?,updated_at=? WHERE id=?`,
-		status, issuerName(leaf), leaf.NotBefore.UnixMilli(), leaf.NotAfter.UnixMilli(), string(resource.Certificate), sealedKey,
-		renewAt(leaf.NotBefore, leaf.NotAfter).UnixMilli(), now.UnixMilli(), id)
+	_, err = s.db.ExecContext(ctx, `UPDATE certificates SET status=$1,issuer=$2,not_before=$3,not_after=$4,certificate_pem=$5,private_key=$6,
+ last_error=NULL,last_error_detail=NULL,last_error_at=NULL,failures=0,renew_at=$7,updated_at=$8 WHERE id=$9`,
+		status, issuerName(leaf), leaf.NotBefore, leaf.NotAfter, string(resource.Certificate), sealedKey,
+		renewAt(leaf.NotBefore, leaf.NotAfter), now, id)
 	if err != nil && ctx.Err() == nil {
 		s.logger.Error("certificate issuance failed", "category", errIssuance)
 	}
@@ -409,15 +409,15 @@ func (s *Service) recordFailure(ctx context.Context, id string, j job, failure *
 	}
 	var err error
 	if !j.issued {
-		_, err = s.db.ExecContext(ctx, `UPDATE certificates SET status='failed',last_error=?,last_error_detail=?,last_error_at=?,failures=?,renew_at=NULL,updated_at=?
- WHERE id=?`, failure.code, detail, now.UnixMilli(), failures, now.UnixMilli(), id)
+		_, err = s.db.ExecContext(ctx, `UPDATE certificates SET status='failed',last_error=$1,last_error_detail=$2,last_error_at=$3,failures=$4,renew_at=NULL,updated_at=$3
+ WHERE id=$5`, failure.code, detail, now, failures, id)
 	} else {
 		status := "valid"
-		if j.notAfter.Valid && j.notAfter.Int64 <= now.UnixMilli() {
+		if j.notAfter.Valid && !j.notAfter.Time.After(now) {
 			status = "expired"
 		}
-		_, err = s.db.ExecContext(ctx, `UPDATE certificates SET status=?,last_error=?,last_error_detail=?,last_error_at=?,failures=?,renew_at=?,updated_at=?
- WHERE id=?`, status, failure.code, detail, now.UnixMilli(), failures, now.Add(backoff(failures)).UnixMilli(), now.UnixMilli(), id)
+		_, err = s.db.ExecContext(ctx, `UPDATE certificates SET status=$1,last_error=$2,last_error_detail=$3,last_error_at=$4,failures=$5,renew_at=$6,updated_at=$4
+ WHERE id=$7`, status, failure.code, detail, now, failures, now.Add(backoff(failures)), id)
 	}
 	if err != nil && ctx.Err() == nil {
 		s.logger.Error("certificate state update failed")

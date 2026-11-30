@@ -22,6 +22,7 @@ import (
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
 	"github.com/wheakerd/veilpost/app/backend/internal/certs"
 	"github.com/wheakerd/veilpost/app/backend/internal/config"
+	"github.com/wheakerd/veilpost/app/backend/internal/database"
 	"github.com/wheakerd/veilpost/app/backend/internal/httpserver"
 	"github.com/wheakerd/veilpost/app/backend/internal/nodes"
 	"github.com/wheakerd/veilpost/app/backend/internal/proxy"
@@ -74,14 +75,17 @@ func run(listenFile string) error {
 	}))
 	slog.SetDefault(logger)
 	gin.SetMode(gin.ReleaseMode)
-	authentication, err := auth.Open(cfg.DataDir)
-	if err != nil {
-		return fmt.Errorf("initialize authentication storage: %w", err)
-	}
-	defer authentication.Close()
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// The stack starts the database next to the backend, so the backend
+	// waits for it instead of failing on its first connection attempt.
+	logger.Info("waiting for the database", "address", cfg.Database.Address())
+	authentication, err := openService(ctx, cfg, serverDatabaseWait)
+	if err != nil {
+		return fmt.Errorf("initialize storage: %w", err)
+	}
+	defer authentication.Close()
 
 	go pruneExpired(ctx, authentication, logger)
 	// Certificate issuance and renewal run in their own scheduler; Stop
@@ -209,7 +213,7 @@ var adminCommands = map[string]func([]string) error{
 			if err != nil {
 				return nil, nil, err
 			}
-			service, err := auth.Open(cfg.DataDir)
+			service, err := openService(context.Background(), cfg, commandDatabaseWait)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -307,10 +311,27 @@ func withService(action func(*auth.Service) error) error {
 	if err != nil {
 		return err
 	}
-	service, err := auth.Open(cfg.DataDir)
+	service, err := openService(context.Background(), cfg, commandDatabaseWait)
 	if err != nil {
 		return err
 	}
 	defer service.Close()
 	return action(service)
+}
+
+// How long the server and the local commands wait for the database to
+// accept connections.
+const (
+	serverDatabaseWait  = 2 * time.Minute
+	commandDatabaseWait = 15 * time.Second
+)
+
+// openService connects to the database, migrates it and opens the
+// authentication store with master.key from the data directory.
+func openService(ctx context.Context, cfg config.Config, wait time.Duration) (*auth.Service, error) {
+	db, err := database.Open(ctx, cfg.Database, wait)
+	if err != nil {
+		return nil, err
+	}
+	return auth.Open(ctx, cfg.DataDir, db)
 }

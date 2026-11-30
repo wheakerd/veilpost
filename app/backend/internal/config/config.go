@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -11,14 +12,19 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/wheakerd/veilpost/app/backend/internal/database"
 )
 
 type Config struct {
 	HTTPAddr        string
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
-	DataDir         string
-	Development     bool
+	// DataDir holds master.key.
+	DataDir     string
+	Development bool
+	// Database is the PostgreSQL server, database and role (VPN_DATABASE_*).
+	Database database.Config
 	// AccessIP and AccessPort are the console address (VPN_ACCESS_IP and
 	// VPN_ACCESS_PORT); both are zero when no access address is set.
 	AccessIP   netip.Addr
@@ -62,6 +68,9 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	cfg.DataDir = value("VPN_DATA_DIR", "data")
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		return Config{}, fmt.Errorf("VPN_DATA_DIR must not be empty")
+	}
+	if err := loadDatabase(&cfg, value); err != nil {
+		return Config{}, err
 	}
 	// A retired setting stops the service rather than being ignored.
 	if value("VPN_PUBLIC_ORIGIN", "") != "" {
@@ -114,6 +123,25 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, fmt.Errorf("VPN_SHUTDOWN_TIMEOUT must be a positive duration, such as 10s")
 	}
 	return cfg, nil
+}
+
+// loadDatabase reads the PostgreSQL settings. The password is only ever
+// read from VPN_DATABASE_PASSWORD_FILE, never from the environment.
+func loadDatabase(cfg *Config, value func(name, fallback string) string) error {
+	if value("VPN_DATABASE_PASSWORD", "") != "" || value("VPN_DATABASE_URL", "") != "" {
+		return errors.New("the database password is read only from VPN_DATABASE_PASSWORD_FILE; unset VPN_DATABASE_PASSWORD and VPN_DATABASE_URL")
+	}
+	port := value("VPN_DATABASE_PORT", "5432")
+	number, err := strconv.Atoi(port)
+	if err != nil || strconv.Itoa(number) != port {
+		return errors.New("VPN_DATABASE_PORT must be a port between 1 and 65535")
+	}
+	cfg.Database = database.Config{
+		Host: value("VPN_DATABASE_HOST", "127.0.0.1"), Port: number,
+		Name: value("VPN_DATABASE_NAME", "veilpost"), User: value("VPN_DATABASE_USER", "veilpost"),
+		PasswordFile: value("VPN_DATABASE_PASSWORD_FILE", ""),
+	}
+	return cfg.Database.Validate()
 }
 
 // loadAccess derives the accepted Host and Origin from the access address:

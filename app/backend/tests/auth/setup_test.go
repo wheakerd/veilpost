@@ -14,16 +14,13 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
+	"github.com/wheakerd/veilpost/app/backend/tests/internal/testdb"
 )
 
 // emptyFixture is a console with no account yet.
 func emptyFixture(t *testing.T) (*auth.Service, *time.Time) {
 	t.Helper()
-	service, err := auth.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { service.Close() })
+	service := testdb.Service(t)
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 	service.SetClock(func() time.Time { return now })
 	return service, &now

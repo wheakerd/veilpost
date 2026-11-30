@@ -7,7 +7,8 @@
 // Nothing under cmd/ or internal/ imports it, and no build, image or release
 // includes it: the smoke test builds it and runs it once, with the backend
 // stopped, in a container that mounts only the disposable stack's data
-// volume.
+// volume and its database password, on the stack's database network. It
+// reads the database settings from VPN_DATABASE_* like the backend.
 package main
 
 import (
@@ -35,6 +36,8 @@ import (
 	"github.com/go-acme/lego/v4/certcrypto"
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
 	"github.com/wheakerd/veilpost/app/backend/internal/certs"
+	"github.com/wheakerd/veilpost/app/backend/internal/config"
+	"github.com/wheakerd/veilpost/app/backend/internal/database"
 )
 
 // Output is printed as one JSON object: the throwaway root the test trusts,
@@ -66,13 +69,21 @@ func run() error {
 	if !strings.HasSuffix(*domain, ".test") || strings.Count(*domain, ".") < 1 {
 		return errors.New("-domain must be a name under .test")
 	}
-	service, err := auth.Open(*dataDir)
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	db, err := database.Open(ctx, cfg.Database, 30*time.Second)
+	if err != nil {
+		return err
+	}
+	service, err := auth.Open(ctx, *dataDir, db)
 	if err != nil {
 		return err
 	}
 	defer service.Close()
 	certService := certs.New(service, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	ctx := context.Background()
 	id, err := insertRequest(ctx, service, *domain)
 	if err != nil {
 		return err
@@ -134,7 +145,7 @@ func insertRequest(ctx context.Context, service *auth.Service, domain string) (s
 		return "", err
 	}
 	names, _ := json.Marshal([]string{domain})
-	now := time.Now().UnixMilli()
+	now := time.Now()
 	tx, err := service.Database().BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
@@ -144,12 +155,12 @@ func insertRequest(ctx context.Context, service *auth.Service, domain string) (s
 		query string
 		args  []any
 	}{
-		{"INSERT INTO dns_credentials(id,name,provider,secrets,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+		{"INSERT INTO dns_credentials(id,name,provider,secrets,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6)",
 			[]any{credentialID, "Stack test", "cloudflare", secrets, now, now}},
-		{"INSERT INTO acme_accounts(id,directory_url,email,private_key,created_at) VALUES(?,?,?,?,?)",
+		{"INSERT INTO acme_accounts(id,directory_url,email,private_key,created_at) VALUES($1,$2,$3,$4,$5)",
 			[]any{accountID, "https://acme.invalid/directory", "stack-test@example.com", sealedAccount, now}},
 		{`INSERT INTO certificates(id,domains,ca_directory,acme_account_id,dns_credential_id,status,created_at,updated_at)
- VALUES(?,?,?,?,?,'pending',?,?)`, []any{id, string(names), "https://acme.invalid/directory", accountID, credentialID, now, now}},
+ VALUES($1,$2,$3,$4,$5,'pending',$6,$7)`, []any{id, string(names), "https://acme.invalid/directory", accountID, credentialID, now, now}},
 	} {
 		if _, err := tx.ExecContext(ctx, statement.query, statement.args...); err != nil {
 			return "", err

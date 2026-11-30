@@ -211,6 +211,8 @@ def deploy_files(version, repository, images):
         ('veilpost', render_script((DEPLOY / 'veilpost').read_text(), release_version=version,
                                    release_repository=repository).encode(), True),
         ('install.sh', installer.encode(), True),
+        # Sourced by the database image on its first start; not executable.
+        ('database-init.sh', (DEPLOY / 'database-init.sh').read_bytes(), False),
         ('README.md', (ROOT / 'docs/install.md').read_bytes(), False),
     ]
 

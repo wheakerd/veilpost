@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Go 1.27.4 + Gin 1.12.0，使用纯 Go SQLite 驱动，支持无 CGO 构建。认证接口、节点注册与控制通道（节点设计第 1
+Go 1.27.4 + Gin 1.12.0。数据保存在 PostgreSQL 中，使用纯 Go 驱动 `pgx/v5`（经 `pgx/v5/stdlib` 接入 `database/sql`），支持无 CGO 构建。认证接口、节点注册与控制通道（节点设计第 1
 阶段）、软件商店（内置目录与安装状态），以及证书与 DNS 服务商凭据（ACME / DNS-01）已经实现，不包含默认账号、Mock 或绕过登录的开发接口。
 
 ## 启动与创建账号
@@ -17,22 +17,23 @@ Go 1.27.4 + Gin 1.12.0，使用纯 Go SQLite 驱动，支持无 CGO 构建。认
 sudo。密码通过标准输入交给后端，保存到 Git 忽略的 `.runtime/admin-credentials/` 文本文件，目录权限 `700`、文件权限 `600`
 ；终端只输出文件位置。请在保存到密码管理器后删除明文文件。每次生成均使用独立文件，不覆盖已有凭据；创建失败或结果不明时保留文件，不自动重试或重置已有账号。
 
-原生开发使用 `VPN_API_BIN=/path/veilpost-api VPN_DATA_DIR=/path/data GENERATE_PASSWORD=1 sh scripts/admin-create.sh`，
-`VPN_DATA_DIR` 必须与运行中的服务一致。可用 `VPN_CREDENTIALS_DIR` 指定密码文件目录。生产安装在其 Compose 栈中运行后端，
+原生开发使用 `VPN_API_BIN=/path/veilpost-api VPN_DATA_DIR=/path/data VPN_DATABASE_PORT=PORT VPN_DATABASE_PASSWORD_FILE=/path/database-password GENERATE_PASSWORD=1 sh scripts/admin-create.sh`，
+`VPN_DATA_DIR` 和数据库设置必须与运行中的服务一致（数据库端口见 `make native-status`）。可用 `VPN_CREDENTIALS_DIR` 指定密码文件目录。生产安装在其 Compose 栈中运行后端，
 并用 `veilpost admin-create` 创建管理员。[安装与运维 Veilpost](../../docs/install.zh-CN.md)
 
-在 Linux 上，在 `app/backend/` 中运行 `make dev-start` 可构建后端并在后台启动。`make dev-status` 显示实际回环端口，`make dev-logs` 查看最近的日志，`make dev-restart` 和 `make dev-stop` 分别重启和停止后端。Go 启动器与仓库根目录的 `make native-*` 共用进程记录和 `.runtime/backend-data` 数据目录。前端开发启动器会自动识别运行中的后端。
+在 Linux 上，在 `app/backend/` 中运行 `make dev-start` 可构建后端并在后台启动。`make dev-status` 显示实际回环端口，`make dev-logs` 查看最近的日志，`make dev-restart` 和 `make dev-stop` 分别重启和停止后端。Go 启动器与仓库根目录的 `make native-*` 共用进程记录和 `.runtime/backend-data` 数据目录（存放 `master.key`）。启动后端前，它以 Docker 容器 `veilpost-native-database` 运行 PostgreSQL，并采用生产栈的加固设置：数据保存在同名数据卷中，端口只发布在 `127.0.0.1` 上，两个密码和访问规则保存在 `.runtime/native/` 中（`0700` 目录中的 `0644` 文件）。容器和数据卷带有 `veilpost.checkout` 标签；从不接管、停止或删除其他检出目录的容器和数据卷。`dev-status` 也会报告数据库状态；`dev-stop` 删除容器并保留数据卷；若进程记录指向一个正在运行、但当前检出目录无法证明由自己启动的后端（例如其他检出目录的后端），则该进程和数据库都会继续运行。前端开发启动器会自动识别运行中的后端。
 
-如需在前台运行后端：
+如需在前台针对某个 PostgreSQL 服务器（例如原生模式的数据库）运行后端：
 
 ```bash
-VPN_ENV=development VPN_DATA_DIR=../../.runtime/backend-data make run
+VPN_ENV=development VPN_DATA_DIR=../../.runtime/backend-data VPN_DATABASE_PORT=PORT \
+  VPN_DATABASE_PASSWORD_FILE=../../.runtime/native/database-password make run
 ```
 
 `veilpost-api setup-token` 在尚无账号时签发首次初始化令牌，并打印初始化链接（`<origin>/setup#token=…`），链接按 `VPN_ACCESS_IP` 与 `VPN_ACCESS_PORT` 生成。令牌为 256 位，只能使用一次，15 分钟内有效，只保存 SHA-256 哈希。`--wait` 会一直运行到管理员创建成功，当前链接过期时打印新链接；`--json` 每行输出一个 JSON 事件。初始化页面通过 `POST /api/auth/setup` 创建管理员，按客户端地址限流为每 5 分钟 30 次。无论通过初始化页面还是 `admin-create` 创建任何账号，所有初始化令牌都会失效。
 
 原生创建账号时，通过标准输入把密码交给 `bin/veilpost-api admin-create --username <账号> --password-stdin`
-；不要把密码写进命令行、环境变量或仓库文件。该命令仅能由有权访问数据目录的本机用户执行，不存在公开注册接口。
+；不要把密码写进命令行、环境变量或仓库文件。该命令仅能由有权访问数据目录和数据库密码的本机用户执行，不存在公开注册接口。
 
 本地恢复命令同样只接受标准输入密码，并撤销该账号的全部会话：
 
@@ -44,13 +45,15 @@ VPN_ENV=development VPN_DATA_DIR=../../.runtime/backend-data make run
 
 ## 持久化与安全边界
 
-- `auth.sqlite` 保存用户、Argon2id 密码哈希、会话哈希、待绑定信息、恢复码哈希和限流计数，以及节点（名称、状态、Ed25519
+- PostgreSQL 数据库保存用户、Argon2id 密码哈希、会话哈希、待绑定信息、恢复码哈希和限流计数，以及节点（名称、状态、Ed25519
   公钥、代理程序版本、最后通信时间）、注册令牌的 SHA-256 哈希和代理程序请求随机数，以及已安装软件（`installed_apps`：目录版本、配置
   JSON、安装与修改时间）。节点私钥只保存在节点上；未安装的软件不保存任何配置。证书部分保存 DNS 服务商凭据、ACME 账户和证书（见下文）。
-- 数据库版本记录在 `PRAGMA user_version`（当前为 5，v3 为软件商店，v4 为证书与 DNS 服务商，v5 为节点 Docker 安装）。启动时在写锁事务内按顺序执行未应用的迁移，遇到更新版本的数据库拒绝启动。
-- `master.key` 是首次初始化时随机生成的 32 字节密钥，权限为 0600。TOTP 密钥和软件的敏感配置项使用 AES-GCM 加密保存；其他包通过
+- 结构版本记录在 `schema_version` 表中（当前为 1；该表拒绝负数版本）。启动时由一个进程在专用连接上取得会话级咨询锁，在一个可重试的可串行化事务中按顺序执行未应用的迁移，因此同时启动的多个进程只会执行每一步一次；遇到更新版本的数据库拒绝启动。时间戳为 UTC 的 `timestamptz`，二进制值为 `bytea`；接口以 UTC、毫秒精度报告时间。
+- 后端以一个拥有自身数据库、没有其他权限的角色登录（Compose 栈中为 `veilpost`）。密码只从 `VPN_DATABASE_PASSWORD_FILE` 指定的文件读取；设置 `VPN_DATABASE_PASSWORD` 或 `VPN_DATABASE_URL` 会使服务拒绝启动，而不会被采用。连接使用 `sslmode=disable`，因为它只经过栈的内部网络。连接错误和日志只给出数据库地址，从不包含角色、密码或连接字符串。启动时后端最多等待数据库两分钟（本地命令 15 秒）。
+- 涉及多条语句的写操作都在 `SERIALIZABLE` 事务中执行；因序列化失败或死锁（`40001`、`40P01`）失败的事务会重新执行，间隔随机且逐次增长，最多共执行 8 次，之后报错。此类事务内只做数据库操作，从不调用 ACME、DNS 服务商、Docker 或节点。配合唯一约束和单语句 upsert，并发请求下初始化令牌与注册令牌仍只能使用一次、随机数不能重复、占用检查（`CREDENTIAL_IN_USE`、`CERTIFICATE_IN_USE`）与限流保持准确。
+- `master.key` 是首次初始化时随机生成的 32 字节密钥，权限为 0600。它仍是 `VPN_DATA_DIR` 中独立于数据库的文件，因此仅凭数据库导出无法解密加密保存的机密。数据目录不存在时，后端以 0700 权限创建它，从不修改已有的数据目录；只在空目录中创建密钥，因此对含有其他文件却没有密钥的目录（例如旧的 `auth.sqlite`）会拒绝启动。旧 `auth.sqlite` 中的数据不会迁移：若旁边有 `master.key`，后端会使用空的 PostgreSQL 数据库启动并忽略该文件。TOTP 密钥和软件的敏感配置项使用 AES-GCM 加密保存；其他包通过
   `auth` 的 `Seal` / `Unseal` 使用该密钥，附加数据绑定用途（软件配置为 `apps:<id>:<配置项>`
-  ），密文不能挪到其他记录或字段。数据库存在而密钥缺失时拒绝启动，不能自动重置密钥。
+  ），密文不能挪到其他记录或字段。数据库已有结构而密钥缺失时拒绝启动，不能自动重置密钥。
 - Cookie 会话令牌为随机 256 位值，数据库只存 SHA-256；完整会话有效期八小时，待验证与绑定流程五分钟。
 - 密码登录和完成验证都会轮换令牌；启用 / 关闭两步验证和修改密码会撤销其他会话。用户也可在账号安全页退出其他会话。
 - TOTP 采用 SHA-1、六位、30 秒，允许相邻一个时间窗口，同一时间步不能重复使用；恢复码在事务内一次性消费，只在启用成功时返回明文。
@@ -92,25 +95,29 @@ VPN_ENV=development VPN_DATA_DIR=../../.runtime/backend-data make run
 `/etc/resolv.conf`）和各域名的权威 DNS 服务器，用于检查验证记录是否生效（等待最长 5 分钟）。ACME 请求遵循 `HTTPS_PROXY`
 等代理环境变量。服务商客户端只使用界面保存的凭据，不读取主机上的 AWS、阿里云或腾讯云环境变量、配置文件或实例角色。没有证书和凭据时不会发起任何出站请求。
 
-当前按单实例控制台设计，SQLite 通过 WAL 和事务提供一致性；不要让多个副本共享同一数据文件横向扩容。备份必须同时保存数据库、WAL（若存在）和
-`master.key`；推荐停止后端后备份整个数据目录或命名卷。完整卷与密钥同时泄漏不在数据库加密的保护范围内。
+当前按单实例控制台设计；不要让多个后端连接同一数据库横向扩容。备份必须同时保存数据库和 `master.key`：停止栈后，备份数据库数据卷、后端数据卷和数据库密码。数据库与密钥同时泄漏不在数据库加密的保护范围内。
 
 ## 配置
 
 程序读取进程环境变量，`.env.example` 不会自动加载。
 
-| 变量                   | 默认值           | 含义                                                        |
-| ---------------------- | ---------------- | ----------------------------------------------------------- |
-| `VPN_ENV`              | `production`     | `development` 才允许本机 HTTP Cookie                        |
-| `VPN_DATA_DIR`         | `data`           | SQLite 与密钥目录；Compose 使用 `/data` 命名卷              |
-| `VPN_HTTP_ADDR`        | `127.0.0.1:8080` | 监听地址，端口 0 由系统分配                                 |
-| `VPN_ACCESS_IP`        | 空               | 控制台 IP；与 `VPN_ACCESS_PORT` 一起决定 API 唯一响应的地址 |
-| `VPN_ACCESS_PORT`      | 空               | 控制台端口，设置 `VPN_ACCESS_IP` 时必填                     |
-| `VPN_ACCESS_DOMAIN`    | 空               | 绑定的域名；取代 IP，成为 API 唯一响应的地址                |
-| `VPN_PROXY_ADMIN`      | 空               | 受管 Caddy 代理的管理 API，`http://host:port`               |
-| `VPN_TRUSTED_PROXIES`  | 空               | 逗号分隔的反向代理 IP 或 CIDR，用于识别客户端               |
-| `VPN_LOG_LEVEL`        | `info`           | slog 级别                                                   |
-| `VPN_SHUTDOWN_TIMEOUT` | `10s`            | 优雅关闭期限                                                |
+| 变量                         | 默认值           | 含义                                                        |
+| ---------------------------- | ---------------- | ----------------------------------------------------------- |
+| `VPN_ENV`                    | `production`     | `development` 才允许本机 HTTP Cookie                        |
+| `VPN_DATA_DIR`               | `data`           | `master.key` 所在目录；Compose 使用 `/data` 命名卷          |
+| `VPN_DATABASE_HOST`          | `127.0.0.1`      | PostgreSQL 主机名或 IP；Compose 栈中为 `database`           |
+| `VPN_DATABASE_PORT`          | `5432`           | PostgreSQL 端口                                             |
+| `VPN_DATABASE_NAME`          | `veilpost`       | 数据库                                                      |
+| `VPN_DATABASE_USER`          | `veilpost`       | 角色                                                        |
+| `VPN_DATABASE_PASSWORD_FILE` | 空               | 首行为该角色密码的文件；必填                                |
+| `VPN_HTTP_ADDR`              | `127.0.0.1:8080` | 监听地址，端口 0 由系统分配                                 |
+| `VPN_ACCESS_IP`              | 空               | 控制台 IP；与 `VPN_ACCESS_PORT` 一起决定 API 唯一响应的地址 |
+| `VPN_ACCESS_PORT`            | 空               | 控制台端口，设置 `VPN_ACCESS_IP` 时必填                     |
+| `VPN_ACCESS_DOMAIN`          | 空               | 绑定的域名；取代 IP，成为 API 唯一响应的地址                |
+| `VPN_PROXY_ADMIN`            | 空               | 受管 Caddy 代理的管理 API，`http://host:port`               |
+| `VPN_TRUSTED_PROXIES`        | 空               | 逗号分隔的反向代理 IP 或 CIDR，用于识别客户端               |
+| `VPN_LOG_LEVEL`              | `info`           | slog 级别                                                   |
+| `VPN_SHUTDOWN_TIMEOUT`       | `10s`            | 优雅关闭期限                                                |
 
 已停用的 `VPN_PUBLIC_ORIGIN` 一经设置，服务即拒绝启动；请改用 `VPN_ACCESS_IP` 与 `VPN_ACCESS_PORT`。在回环地址上或 `VPN_ENV=development` 时，接受的 Origin 为 `http://IP:PORT`，否则为 `https://IP:PORT`（省略协议的默认端口）。`Host` 不是该地址的请求返回 `421 MISDIRECTED_REQUEST`，`/api/health` 和 `/api/ready` 除外。生产模式只接受来自回环地址 Origin 的明文 HTTP 写请求。
 
@@ -134,22 +141,21 @@ VPN_ENV=development VPN_DATA_DIR=../../.runtime/backend-data make run
 
 ## 接口与验证
 
-`GET /api/health` 是存活检查，`GET /api/ready`
-检查认证存储连接；健康检查不代表已创建管理员或已有 VPN 节点。`veilpost-api healthcheck` 按 `VPN_HTTP_ADDR` 的端口访问
+`GET /api/health` 是存活检查，数据库两秒内未应答时 `GET /api/ready`
+返回 `503`；健康检查不代表已创建管理员或已有 VPN 节点。`veilpost-api healthcheck` 按 `VPN_HTTP_ADDR` 的端口访问
 `/api/ready`，监听全部地址时使用 `127.0.0.1`。
 
 ```bash
-make check  # 格式、go vet、真实 SQLite/HTTP/TOTP 测试及竞态检测、构建
+make check  # 格式、go vet、真实 PostgreSQL/HTTP/TOTP 测试及竞态检测、构建
 make build
 ./bin/veilpost-api --version
 ```
 
-测试不与源码放在一起，位于 `tests/<包名>/`，以外部包 `<包名>_test` 的形式只调用公开接口；测试需要的时钟、协作对象注入点与纯函数在各包的 `export.go` 中显式导出。测试覆盖会话持久化、过期与撤销、真实 TOTP、防重放、并发恢复码消费、密码错误、限流、Cookie 与 Origin
-校验、日志边界和优雅关闭；节点部分覆盖签名已知向量、重放、时钟偏差、篡改、吊销与长轮询唤醒、注册令牌一次性核销、过期与重新签发、已吊销节点删除、按节点限流、清理和数据库迁移；软件商店部分覆盖目录清单加载与校验、迁移
-v2→v3、安装 / 卸载 /
+测试不与源码放在一起，位于 `tests/<包名>/`，以外部包 `<包名>_test` 的形式只调用公开接口；测试需要的时钟、协作对象注入点与纯函数在各包的 `export.go` 中显式导出。`make test` 和 `make check` 通过 `../../scripts/test-database.py` 运行测试，它会启动一个一次性 PostgreSQL 容器（需要 Docker）；每个测试在其中创建并删除自己的数据库，单独运行 `go test` 会失败并提示该包装脚本。测试覆盖会话持久化、过期与撤销、真实 TOTP、防重放、并发恢复码消费、密码错误、限流、Cookie 与 Origin
+校验、日志边界和优雅关闭；节点部分覆盖签名已知向量、重放、时钟偏差、篡改、吊销与长轮询唤醒、注册令牌一次性核销、过期与重新签发、已吊销节点删除、按节点限流和清理；并发测试在 PostgreSQL 上发起相互竞争的请求：用同一个令牌和用多个令牌同时初始化、用同一个注册令牌注册、把同一把密钥同时注册到两个节点、重复的随机数、限流、同时使用同一个动态码和恢复码、删除凭据的同时用它申请证书，以及同时删除绑定域名的两张证书；另有测试强制制造序列化冲突，检查重试及其上限。结构测试覆盖并发首次启动、更新版本的结构、缺失 `master.key`，以及只读的数据目录；软件商店部分覆盖目录清单加载与校验、安装 / 卸载 /
 配置接口与权限、配置校验、敏感项加密且不回显，以及日志边界；证书部分覆盖凭据加密与不回显、密文与记录绑定、密码确认、删除限制、域名 /
 ACME 目录 / 邮箱 / EAB 校验、退避与续期时间，并用进程内的 Let's Encrypt Pebble 测试 CA 与进程内 DNS
-服务器完成真实的签发、续期（新私钥、复用账户）、EAB 注册、错误分类和后台任务取消，不访问公网，不调用真实服务商。证书测试还覆盖为绑定域名选择证书以及拒绝删除该证书。代理测试检查为回环地址、网络地址和绑定域名生成的 Caddy 配置（只接受该域名 SNI 的 TLS、HSTS、无有效证书时不加载证书），并对进程内模拟的管理 API 进行同步（启动时加载、重启后的配置偏离、证书变化、重试与错误报告）。`tests/stack/seedcert` 不是测试：`scripts/production-smoke.py` 构建它，用于在一次性栈中保存由临时 CA 签发的证书；任何构建、镜像或发布都不包含它。测试数据库使用临时目录，不接触开发数据卷。
+服务器完成真实的签发、续期（新私钥、复用账户）、EAB 注册、错误分类和后台任务取消，不访问公网，不调用真实服务商。证书测试还覆盖为绑定域名选择证书以及拒绝删除该证书。代理测试检查为回环地址、网络地址和绑定域名生成的 Caddy 配置（只接受该域名 SNI 的 TLS、HSTS、无有效证书时不加载证书），并对进程内模拟的管理 API 进行同步（启动时加载、重启后的配置偏离、证书变化、重试与错误报告）。`tests/stack/seedcert` 不是测试：`scripts/production-smoke.py` 构建它，用于在一次性栈中保存由临时 CA 签发的证书；任何构建、镜像或发布都不包含它。测试数据库只存在于本次运行的一次性容器中，数据目录使用临时目录；它们从不接触开发数据卷。
 
 ACME 客户端为 `github.com/go-acme/lego/v4`，只导入 Cloudflare、阿里云 DNS、腾讯云 DNSPod 与 AWS Route 53 四个 DNS
 子包；Pebble（`github.com/letsencrypt/pebble/v2`）只用于测试，不进入构建产物。Go 模块路径为

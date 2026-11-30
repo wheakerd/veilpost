@@ -105,7 +105,8 @@ main() {
   case "${1:-}" in
     -h|--help)
       printf '%s\n' 'USERNAME=admin GENERATE_PASSWORD=1 sh scripts/admin-create.sh' \
-        '原生部署: VPN_API_BIN=/path/veilpost-api VPN_DATA_DIR=/path/data sh admin-create.sh' \
+        '原生部署: VPN_API_BIN=/path/veilpost-api VPN_DATA_DIR=/path/data VPN_DATABASE_PORT=PORT' \
+        '  VPN_DATABASE_PASSWORD_FILE=/path/database-password sh admin-create.sh（端口见 make native-status）' \
         'ADMIN_ACTION=reset-password 重置已有账号密码；ADMIN_ACTION=reset-two-factor 移除其两步验证。' \
         'VPN_CREDENTIALS_DIR 可指定密码文件目录；缺少 OpenSSL/coreutils 时自动安装。'
       return ;;

@@ -5,9 +5,15 @@ Completes first-run setup through the real setup API with a token from
 the proxy so the backend must push its configuration again, and confirms
 that the session survived and that the host cannot reach the admin API.
 
+It checks the PostgreSQL container: its password file under secrets/, its
+hardening, that it publishes no port and that neither the host nor the
+proxy reaches it, that only the backend's subnet may sign in, that
+/api/ready reports its outage, that data survives its restart, and that no
+log holds the password.
+
 It then binds a reserved test domain with `veilpost bind-domain`: the
 test-only seeder in app/backend/tests/stack/seedcert writes a certificate
-from a throwaway CA into the stopped backend's volume, and the domain must
+from a throwaway CA into the stopped backend's database, and the domain must
 be served only over HTTPS on port 443 with that certificate, HSTS, and no
 access by IP, until `veilpost unbind-domain` restores the IP address.
 It needs Go to build the seeder, and port 443 free on 127.0.0.1.
@@ -45,8 +51,8 @@ project = os.environ.get('VPN_COMPOSE_PROJECT', '')
 # below are assertions, so such a run is refused.
 if not __debug__:
     raise SystemExit('Run this test without python -O.')
-if os.environ.get('CI') != 'true' or project in ('', 'veilpost', 'veilpost-dev'):
-    raise SystemExit('This test only runs with CI=true on a disposable installation named by VPN_COMPOSE_PROJECT.')
+if os.environ.get('CI') != 'true' or project != 'veilpost-ci-prod':
+    raise SystemExit('This test only runs with CI=true and VPN_COMPOSE_PROJECT=veilpost-ci-prod, on a disposable installation.')
 
 directory = Path(sys.argv[1]).resolve()
 settings = dict(line.split('=', 1) for line in (directory / '.env').read_text().splitlines() if '=' in line and not line.startswith('#'))
@@ -126,6 +132,86 @@ for address, port in (('10.250.250.250', 2019), ('10.250.250.251', 8080)):
     with socket.socket() as probe:
         probe.settimeout(2)
         assert probe.connect_ex((address, port)) != 0, f'The host reached {address}:{port} on the control network'
+
+# ---- Database ---------------------------------------------------------------
+
+secrets_dir = directory / 'secrets'
+password_file = secrets_dir / 'database-password'
+superuser_file = secrets_dir / 'database-superuser-password'
+assert secrets_dir.stat().st_mode & 0o777 == 0o700, 'secrets/ is private'
+assert sorted(path.name for path in secrets_dir.iterdir()) == ['database-password', 'database-superuser-password'], 'secrets/ content'
+for path in (password_file, superuser_file):
+    assert path.stat().st_mode & 0o777 == 0o644 and re.fullmatch(r'[0-9a-f]{64}\n', path.read_text()), f'{path.name} format'
+assert password_file.read_text() != superuser_file.read_text(), 'The superuser has its own password'
+database = compose('ps', '-q', 'database').strip()
+inspected = json.loads(subprocess.run(['docker', 'inspect', database], check=True, text=True, capture_output=True).stdout)[0]
+host_config = inspected['HostConfig']
+assert inspected['Config']['User'] == '70:70' and host_config['ReadonlyRootfs'] is True and host_config['CapDrop'] == ['ALL'], host_config
+assert 'no-new-privileges:true' in host_config['SecurityOpt'] and not host_config.get('PortBindings'), host_config
+assert subprocess.run(['docker', 'port', database], check=True, text=True, capture_output=True).stdout.strip() == '', 'database port'
+networks = inspected['NetworkSettings']['Networks']
+assert list(networks) == [f'{project_name}_database'], networks
+database_ip = next(iter(networks.values()))['IPAddress']
+with socket.socket() as probe:
+    probe.settimeout(2)
+    assert probe.connect_ex((database_ip, 5432)) != 0, f'The host reached the database at {database_ip}'
+# The proxy is not on the database network and cannot open a TCP connection
+# to it; the same probe does reach the backend on the control network.
+proxy = compose('ps', '-q', 'proxy').strip()
+proxy_networks = json.loads(subprocess.run(['docker', 'inspect', '--format', '{{json .NetworkSettings.Networks}}', proxy], check=True,
+                                           text=True, capture_output=True).stdout)
+assert f'{project_name}_database' not in proxy_networks, proxy_networks
+
+
+def proxy_connects(address, port):
+    return compose_status('exec', '-T', 'proxy', 'nc', '-z', '-w', '2', address, str(port)) == 0
+
+
+def compose_status(*arguments):
+    return subprocess.run(['docker', 'compose', '--project-directory', str(directory), '--env-file', str(directory / '.env'),
+                           '-f', str(directory / 'compose.yaml'), '-p', project_name, *arguments], capture_output=True).returncode
+
+
+assert proxy_connects(settings.get('VPN_BACKEND_ADDRESS', '10.250.250.251'), 8080), 'The probe reaches the backend'
+assert not proxy_connects(database_ip, 5432), f'The proxy opened a TCP connection to the database at {database_ip}'
+assert not proxy_connects('database', 5432), 'The proxy reached the database by name'
+# The rules come from the read-only file the manager wrote, at every start.
+subnet = settings.get('VPN_DATABASE_SUBNET', '10.250.250.240/29')
+assert subnet in (directory / '.env').read_text(), 'The installer saves the database subnet'
+hba = compose('exec', '-T', 'database', 'cat', '/etc/postgresql/pg_hba.conf').split('\n')
+assert [line.split() for line in hba if line.strip() and not line.startswith('#')] == [
+    ['local', 'all', 'postgres', 'trust'], ['local', 'all', 'all', 'scram-sha-256'], ['host', 'veilpost', 'veilpost', subnet, 'scram-sha-256'],
+], hba
+assert compose('exec', '-T', 'database', 'psql', '-At', '--no-psqlrc', '-U', 'postgres', '-c', 'SHOW hba_file').strip() == \
+    '/etc/postgresql/pg_hba.conf', 'hba_file'
+
+
+def tcp_login(user, database, password_path):
+    """psql over TCP inside the database container; the password arrives on standard input."""
+    return subprocess.run(['docker', 'compose', '--project-directory', str(directory), '--env-file', str(directory / '.env'),
+                           '-f', str(directory / 'compose.yaml'), '-p', project_name, 'exec', '-T', 'database', 'sh', '-c',
+                           f'read -r PGPASSWORD; export PGPASSWORD; exec psql -At --no-psqlrc -h 127.0.0.1 -U {user} -d {database} -c "SELECT 1"'],
+                          input=password_path.read_text(), text=True, capture_output=True)
+
+
+# The superuser is refused by the rules, not by a wrong password.
+refused = tcp_login('postgres', 'postgres', superuser_file)
+assert refused.returncode != 0 and 'no pg_hba.conf entry' in refused.stderr and 'password authentication failed' not in refused.stderr, \
+    refused.stderr
+roles = compose('exec', '-T', 'database', 'psql', '-At', '--no-psqlrc', '-U', 'postgres', '-c',
+                "SELECT rolsuper,rolcreatedb,rolcreaterole,rolreplication FROM pg_roles WHERE rolname='veilpost'").strip()
+assert roles == 'f|f|f|f', roles
+# The backend reports a database outage and recovers when it returns.
+compose('stop', 'database')
+for _ in range(60):
+    if request('/api/ready')[0] == 503:
+        break
+    time.sleep(1)
+else:
+    raise AssertionError('/api/ready stayed ready while the database was stopped')
+compose('start', 'database')
+wait_ready()
+assert json.loads(request('/api/auth/session', cookie=cookie)[2])['user']['username'] == username, 'data survives a database restart'
 
 # ---- Domain binding ---------------------------------------------------------
 
@@ -255,12 +341,17 @@ architecture = subprocess.run(['docker', 'version', '--format', '{{.Server.Arch}
 subprocess.run(['go', 'build', '-trimpath', '-o', str(work / 'seedcert'), './tests/stack/seedcert'], cwd=ROOT / 'app/backend', check=True,
                env=os.environ | {'CGO_ENABLED': '0', 'GOOS': 'linux', 'GOARCH': architecture})
 
-# The seeder writes into the volume only while the backend is stopped.
+# The seeder writes only while the backend is stopped. It reads master.key
+# from the backend's volume and joins the database network like the backend.
 compose('stop', 'backend')
-# Copied in rather than bind-mounted, so that SELinux hosts need no relabeling.
-seeder = subprocess.run(['docker', 'create', '--network', 'none', '--user', '1000:1000', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
-                         '-e', 'VPN_STACK_TEST=disposable', '-v', f'{project_name}_backend-data:/data', '--entrypoint', '/usr/local/bin/seedcert', image,
-                         '-data', '/data', '-domain', DOMAIN], check=True, text=True, capture_output=True).stdout.strip()
+# The seeder binary is copied in; the password is mounted read-only like
+# the backend's, labeled for SELinux.
+seeder = subprocess.run(['docker', 'create', '--network', f'{project_name}_database', '--user', '1000:1000', '--cap-drop', 'ALL',
+                         '--security-opt', 'no-new-privileges:true', '-e', 'VPN_STACK_TEST=disposable', '-e', 'VPN_DATABASE_HOST=database',
+                         '-e', 'VPN_DATABASE_PASSWORD_FILE=/run/secrets/database-password', '-v', f'{project_name}_backend-data:/data',
+                         '-v', f'{password_file}:/run/secrets/database-password:ro,z',
+                         '--entrypoint', '/usr/local/bin/seedcert', image, '-data', '/data', '-domain', DOMAIN],
+                        check=True, text=True, capture_output=True).stdout.strip()
 try:
     subprocess.run(['docker', 'cp', str(work / 'seedcert'), f'{seeder}:/usr/local/bin/seedcert'], check=True, capture_output=True)
     seeded = subprocess.run(['docker', 'start', '--attach', seeder], check=True, text=True, capture_output=True).stdout
@@ -356,7 +447,17 @@ assert closed(https_port), 'The domain port is closed after unbinding'
 assert request(f"/api/certificates/{seed['certificateId']}/delete", {}, cookie=cookie)[0] == 204
 
 request('/api/auth/logout', {}, cookie=cookie)
+# No log of the stack holds the database password or a connection string.
+logs = compose('logs', '--no-color')
+for secret in (password_file, superuser_file):
+    assert secret.read_text().strip() not in logs, f'{secret.name} in the logs'
+assert 'password=' not in logs and 'postgres://' not in logs, 'connection strings in the logs'
+# Health probes and the backend sign in only where the rules allow, so the
+# only rejected connection in the logs is this test's superuser probe.
+rejected = [line for line in logs.splitlines() if 'no pg_hba.conf entry' in line]
+assert rejected and all('user "postgres"' in line for line in rejected), rejected
 published_on = 'HTTPS on 443 only' if https_port == 443 else f'HTTPS only, published on {https_port} instead of 443 (443 not exercised)'
 print('PASS: setup link, session, proxy routing and headers, reconfiguration after a proxy restart, closed control network, '
+      'database isolation, hardening, access rules, outage and restart, '
       f'domain binding ({published_on}, seeded certificate presented, HSTS, no IP access, key kept off the proxy files, certificate in use), '
       'unbinding')

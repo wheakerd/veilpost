@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/wheakerd/veilpost/app/backend/internal/httpserver"
+	"github.com/wheakerd/veilpost/app/backend/tests/internal/testdb"
 	"io"
 	"log/slog"
 	"net/http"
@@ -97,11 +98,7 @@ func TestRequestLogsExcludeSensitiveValues(t *testing.T) {
 func TestNodeRoutesLogOnlyTemplates(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	service, err := auth.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer service.Close()
+	service := testdb.Service(t)
 	authHandler := &auth.Handler{Service: service, Development: true, Logger: logger}
 	router := httpserver.NewRouter(logger, nil, httpserver.Handlers{Auth: authHandler, Nodes: &nodes.Handler{Service: nodes.New(service), Auth: authHandler, Logger: logger}})
 	request := httptest.NewRequest("POST", "http://console.test/api/nodes/node-id-secret/revoke", strings.NewReader(`{"password":"body-secret"}`))
@@ -170,11 +167,7 @@ func TestForwardedClientAddressRequiresTrustedProxy(t *testing.T) {
 func TestAppRoutesLogOnlyTemplates(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	service, err := auth.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer service.Close()
+	service := testdb.Service(t)
 	const password = "password-secret-for-router"
 	if err := service.CreateUser(context.Background(), "router-admin", password); err != nil {
 		t.Fatal(err)
@@ -221,11 +214,7 @@ func TestAppRoutesLogOnlyTemplates(t *testing.T) {
 }
 
 func TestAccessHostIsTheOnlyServedHost(t *testing.T) {
-	service, err := auth.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer service.Close()
+	service := testdb.Service(t)
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	authHandler := &auth.Handler{Service: service, PublicOrigin: "http://127.0.0.1:3000", AccessHost: "127.0.0.1:3000", Logger: logger}
 	router := httpserver.NewRouter(logger, nil, httpserver.Handlers{Auth: authHandler, Nodes: &nodes.Handler{Service: nodes.New(service), Auth: authHandler, Logger: logger}})
@@ -252,11 +241,7 @@ func TestAccessHostIsTheOnlyServedHost(t *testing.T) {
 }
 
 func TestProductionAcceptsPlainHTTPOnlyOnLoopback(t *testing.T) {
-	service, err := auth.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer service.Close()
+	service := testdb.Service(t)
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	router := httpserver.NewRouter(logger, nil, httpserver.Handlers{Auth: &auth.Handler{Service: service, Logger: logger}})
 	post := func(origin string) int {
@@ -280,11 +265,7 @@ func TestProductionAcceptsPlainHTTPOnlyOnLoopback(t *testing.T) {
 }
 
 func TestBoundDomainClosesAccessByIP(t *testing.T) {
-	service, err := auth.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer service.Close()
+	service := testdb.Service(t)
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	// What config.Load derives from VPN_ACCESS_DOMAIN=console.example.com.
 	authHandler := &auth.Handler{Service: service, PublicOrigin: "https://console.example.com", AccessHost: "console.example.com", Logger: logger}

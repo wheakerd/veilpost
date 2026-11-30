@@ -78,7 +78,7 @@ In **Account security**, enable TOTP two-step verification and save your recover
 
 Frontend changes appear through hot module replacement. Run `FRONTEND_PORT=0 make start` to pick a free host port. To open the browser manually, start with `OPEN_BROWSER=false make start`; `SETUP_WAIT=false make start` returns without waiting for setup. The console IP chosen on the first start is saved in `.runtime/dev-access.env`; `VPN_ACCESS_IP=<address> make start` changes it. The console answers only at that address and port. The development stack serves plain HTTP, so use an address other than loopback only on a trusted network.
 
-Compose stores backend data in the `auth-data` volume. Stop the stack before backing up the entire volume, including `auth.sqlite` and `master.key`.
+Compose stores the console's data in PostgreSQL, in the `database-data` volume; the backend reads `master.key` from the `auth-data` volume. The database passwords are in `.runtime/compose/veilpost-dev/`. Stop the stack before backing up both volumes and that directory together.
 
 ### Recover administrator access
 
@@ -89,7 +89,7 @@ Replace `admin` with the account's username. Both commands revoke the account's 
 
 ## Develop and package
 
-Local checks use the repository's pinned Go, Node, and Bun versions and a C compiler. Install dependencies and Playwright Chromium, then run the checks.
+Local checks use the repository's pinned Go, Node, and Bun versions, a C compiler, and Docker, which runs a disposable PostgreSQL for the tests. Install dependencies and Playwright Chromium, then run the checks.
 
 ```bash
 make install
@@ -99,7 +99,7 @@ make check
 
 To run the browser tests with an installed Chrome, use `PLAYWRIGHT_CHANNEL=chrome make check`.
 
-After installing dependencies, use `make native-start` and `make native-stop` for native debugging. Native mode uses a separate data directory. Stop the current stack before switching modes to free the default frontend port, 3000.
+After installing dependencies, use `make native-start` and `make native-stop` for native debugging. Native mode uses a separate data directory and runs its own PostgreSQL container, `veilpost-native-database`. Stop the current stack before switching modes to free the default frontend port, 3000.
 
 Run `make build` to generate the frontend assets and the `veilpost-api` and `veilpost-agent` binaries. `make release VERSION=v0.1.0` builds the backend and proxy images for Linux `amd64` and `arm64`, the installer and deployment bundle, and the node agent archives, with checksums, in `dist/releases/v0.1.0/` and `dist/images/v0.1.0/`. Pushing a version tag triggers the GitHub Actions release workflow, which runs CI, publishes the images to GitHub Container Registry, and then publishes the release.
 

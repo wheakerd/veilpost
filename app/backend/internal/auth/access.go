@@ -18,7 +18,7 @@ import (
 // Failure returns an API error with a stable code and HTTP status.
 func Failure(code string, status int) error { return failure(code, status) }
 
-// Database returns the shared SQLite handle. The schema and its migrations
+// Database returns the shared PostgreSQL handle. The schema and its migrations
 // stay in this package so one file holds every table, backup and Prune.
 func (s *Service) Database() *sql.DB { return s.db }
 

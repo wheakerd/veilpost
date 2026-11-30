@@ -16,6 +16,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
+	"github.com/wheakerd/veilpost/app/backend/tests/internal/testdb"
 )
 
 const (
@@ -38,7 +39,7 @@ type fixture struct {
 func newFixture(t *testing.T) fixture {
 	t.Helper()
 	dir := t.TempDir()
-	service, err := auth.Open(dir)
+	service, err := testdb.Auth(t, testdb.Create(t), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,39 +88,6 @@ func raw(values map[string]any) map[string]json.RawMessage {
 }
 
 func secret(value string) *string { return &value }
-
-func TestVersionTwoDatabaseMigratesToStoreSchema(t *testing.T) {
-	dir := t.TempDir()
-	service, err := auth.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := service.CreateUser(context.Background(), "test-user", testPassword); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.Database().Exec("INSERT INTO nodes(id,name,status,created_at) VALUES('node-a','edge','pending',1)"); err != nil {
-		t.Fatal(err)
-	}
-	// Recreate the released version 2 layout.
-	for _, statement := range []string{"DROP TABLE node_docker", "DROP TABLE certificates", "DROP TABLE acme_accounts", "DROP TABLE dns_credentials", "DROP TABLE installed_apps", "PRAGMA user_version=2"} {
-		if _, err := service.Database().Exec(statement); err != nil {
-			t.Fatal(err)
-		}
-	}
-	service.Close()
-	service, err = auth.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer service.Close()
-	var version, users, nodes, apps int
-	service.Database().QueryRow("PRAGMA user_version").Scan(&version)
-	service.Database().QueryRow("SELECT count(*) FROM users").Scan(&users)
-	service.Database().QueryRow("SELECT count(*) FROM nodes").Scan(&nodes)
-	if err := service.Database().QueryRow("SELECT count(*) FROM installed_apps").Scan(&apps); err != nil || version != auth.SchemaVersion() || users != 1 || nodes != 1 || apps != 0 {
-		t.Fatalf("migration: version %d, users %d, nodes %d, apps %d, error %v", version, users, nodes, apps, err)
-	}
-}
 
 func TestInstallSettingsAndUninstallLifecycle(t *testing.T) {
 	f := newFixture(t)
@@ -248,11 +216,10 @@ func TestSensitiveSettingsAreSealedAndNeverReturned(t *testing.T) {
 	if strings.Contains(text, testSecret) || strings.Contains(text, "c2FsYW1hbmRlci") {
 		t.Fatal("database contains the plaintext secret")
 	}
-	for _, file := range []string{"auth.sqlite", "auth.sqlite-wal"} {
-		data, _ := os.ReadFile(f.dir + "/" + file)
-		if bytes.Contains(data, []byte(testSecret)) {
-			t.Fatalf("%s contains the plaintext secret", file)
-		}
+	// No stored value anywhere in the database holds the plaintext.
+	var leaked bool
+	if err := f.auth.Database().QueryRow(`SELECT EXISTS(SELECT 1 FROM installed_apps a WHERE strpos(a::text, $1)>0)`, testSecret).Scan(&leaked); err != nil || leaked {
+		t.Fatalf("database contains the plaintext secret: %v", err)
 	}
 	if plain, err := f.apps.Secret(ctx, "hysteria2", "salamanderPassword"); err != nil || plain != testSecret {
 		t.Fatalf("unseal: %q %v", plain, err)

@@ -230,12 +230,12 @@ ensure_dependencies() {
 locate_bundle() {
     case "$0" in */*) script_parent=${0%/*} ;; *) script_parent=. ;; esac
     script_dir=$(CDPATH='' cd -- "$script_parent" && pwd -P)
-    if [ -f "$script_dir/compose.yaml" ] && [ -f "$script_dir/veilpost" ]; then
+    if [ -f "$script_dir/compose.yaml" ] && [ -f "$script_dir/veilpost" ] && [ -f "$script_dir/database-init.sh" ]; then
         bundle=$script_dir
         return
     fi
     [ -n "$release_version" ] && [ -n "$bundle_sha256" ] ||
-        fail 'compose.yaml and veilpost are not beside this installer; use the installer of a release.'
+        fail 'compose.yaml, database-init.sh and veilpost are not beside this installer; use the installer of a release.'
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     name="veilpost-$release_version-deploy.tar.gz"
@@ -247,7 +247,7 @@ locate_bundle() {
     mkdir "$work/bundle"
     tar -xzf "$work/$name" -C "$work/bundle"
     bundle=$work/bundle
-    for file in compose.yaml veilpost; do
+    for file in compose.yaml veilpost database-init.sh; do
         [ -f "$bundle/$file" ] && [ ! -L "$bundle/$file" ] || fail "The bundle has no $file."
     done
 }
@@ -319,6 +319,8 @@ install_main() {
     requested_ip=${VPN_ACCESS_IP:-}
     requested_port=${VPN_ACCESS_PORT:-}
     new_project=${VPN_COMPOSE_PROJECT:-veilpost}
+    # The database network of a new installation; saved in .env.
+    requested_subnet=${VPN_DATABASE_SUBNET:-10.250.250.240/29}
     while [ "$#" -gt 0 ]; do
         case "$1" in
         --dir) [ "$#" -ge 2 ] || fail '--dir needs a directory.'; install_dir=$2; shift 2 ;;
@@ -332,7 +334,7 @@ install_main() {
         esac
     done
     # The installation's .env becomes the only source of these settings.
-    unset VPN_ACCESS_IP VPN_ACCESS_PORT VPN_ACCESS_DOMAIN VPN_ACCESS_IP_PORT COMPOSE_PROJECT_NAME
+    unset VPN_ACCESS_IP VPN_ACCESS_PORT VPN_ACCESS_DOMAIN VPN_ACCESS_IP_PORT VPN_DATABASE_SUBNET COMPOSE_PROJECT_NAME
     safe_directory "$install_dir"
     ensure_dependencies
     locate_bundle
@@ -351,9 +353,12 @@ install_main() {
         valid_project "$new_project" || fail 'Invalid VPN_COMPOSE_PROJECT.'
         ip=$(choose_ip)
         port=$(choose_port)
-        write_env "$new_project" "$ip" "$port"
+        valid_subnet "$requested_subnet" || fail 'VPN_DATABASE_SUBNET must be an IPv4 range such as 10.250.250.240/29.'
+        write_env "$new_project" "$ip" "$port" "$requested_subnet"
         load_settings
     fi
+    # An existing database volume keeps its passwords; never replace them.
+    require_existing_secrets
     install_files "$bundle"
     install_command
     printf 'Starting Veilpost on %s...\n' "$console"

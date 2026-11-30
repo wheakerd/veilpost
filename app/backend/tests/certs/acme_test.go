@@ -213,7 +213,7 @@ func TestIssueAndRenewWithPebble(t *testing.T) {
 	if strings.Join(leaf.DNSNames, ",") != "*.example.test,example.test" && strings.Join(leaf.DNSNames, ",") != "example.test,*.example.test" {
 		t.Fatalf("names: %v", leaf.DNSNames)
 	}
-	if want := certs.Timestamp(certs.RenewAt(leaf.NotBefore, leaf.NotAfter).UnixMilli()); *issued.RenewAt != want {
+	if want := certs.Timestamp(certs.RenewAt(leaf.NotBefore, leaf.NotAfter)); *issued.RenewAt != want {
 		t.Fatalf("renew at %s, want %s", *issued.RenewAt, want)
 	}
 	key := f.privateKey(t, issued.ID)
@@ -256,7 +256,7 @@ func TestIssueAndRenewWithPebble(t *testing.T) {
 func (f fixture) privateKey(t *testing.T, id string) crypto.PrivateKey {
 	t.Helper()
 	var sealed []byte
-	if err := f.auth.Database().QueryRow("SELECT private_key FROM certificates WHERE id=?", id).Scan(&sealed); err != nil {
+	if err := f.auth.Database().QueryRow("SELECT private_key FROM certificates WHERE id=$1", id).Scan(&sealed); err != nil {
 		t.Fatal(err)
 	}
 	plain, err := f.auth.Unseal(certs.CertificateKeyPurpose(id), sealed)

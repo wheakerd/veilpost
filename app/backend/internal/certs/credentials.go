@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
+	"github.com/wheakerd/veilpost/app/backend/internal/database"
 )
 
 // Credential is the API view of DNS provider credentials. Secret values are
@@ -44,7 +45,7 @@ func (s *Service) openSecrets(id string, sealed []byte) (map[string]string, erro
 	return secrets, nil
 }
 
-func (s *Service) credentialView(id, name, provider string, sealed []byte, certificates int, created, updated int64) Credential {
+func (s *Service) credentialView(id, name, provider string, sealed []byte, certificates int, created, updated time.Time) Credential {
 	fields := map[string]bool{}
 	// A value that cannot be opened is reported as not set.
 	secrets, _ := s.openSecrets(id, sealed)
@@ -63,7 +64,7 @@ type scanner interface{ Scan(...any) error }
 func (s *Service) scanCredential(row scanner) (Credential, error) {
 	var id, name, provider string
 	var sealed []byte
-	var created, updated int64
+	var created, updated time.Time
 	var certificates int
 	if err := row.Scan(&id, &name, &provider, &sealed, &created, &updated, &certificates); err != nil {
 		return Credential{}, err
@@ -76,7 +77,7 @@ func (s *Service) Credentials(ctx context.Context, session string) ([]Credential
 	if _, err := s.auth.Authorize(ctx, session); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT "+credentialColumns+" FROM dns_credentials c ORDER BY c.name COLLATE NOCASE, c.created_at")
+	rows, err := s.db.QueryContext(ctx, "SELECT "+credentialColumns+" FROM dns_credentials c ORDER BY lower(c.name), c.created_at")
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +94,7 @@ func (s *Service) Credentials(ctx context.Context, session string) ([]Credential
 }
 
 func (s *Service) credential(ctx context.Context, id string) (Credential, error) {
-	credential, err := s.scanCredential(s.db.QueryRowContext(ctx, "SELECT "+credentialColumns+" FROM dns_credentials c WHERE c.id=?", id))
+	credential, err := s.scanCredential(s.db.QueryRowContext(ctx, "SELECT "+credentialColumns+" FROM dns_credentials c WHERE c.id=$1", id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Credential{}, auth.Failure("CREDENTIAL_NOT_FOUND", 404)
 	}
@@ -122,37 +123,35 @@ func (s *Service) CreateCredential(ctx context.Context, session, name, provider 
 	if err != nil {
 		return Credential{}, err
 	}
-	now := s.now().UnixMilli()
-	if _, err := s.db.ExecContext(ctx, "INSERT INTO dns_credentials(id,name,provider,secrets,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+	now := s.now()
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO dns_credentials(id,name,provider,secrets,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6)",
 		id, name, provider, sealed, now, now); err != nil {
 		return Credential{}, err
 	}
 	return s.credential(ctx, id)
 }
 
-// confirmedCredential re-checks the password, then opens a transaction and
-// reads the credential inside it.
-func (s *Service) confirmedCredential(ctx context.Context, session, id, password string) (*sql.Tx, string, []byte, error) {
+// confirmedCredential re-checks the password, then runs fn in a
+// serializable transaction with the credential read inside it.
+func (s *Service) confirmedCredential(ctx context.Context, session, id, password string, fn func(tx *sql.Tx, provider string, sealed []byte) error) error {
 	if _, err := s.auth.ConfirmPassword(ctx, session, password); err != nil {
-		return nil, "", nil, err
+		return err
 	}
 	if !idPattern.MatchString(id) {
-		return nil, "", nil, auth.Failure("CREDENTIAL_NOT_FOUND", 404)
+		return auth.Failure("CREDENTIAL_NOT_FOUND", 404)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	var provider string
-	var sealed []byte
-	if err = tx.QueryRowContext(ctx, "SELECT provider,secrets FROM dns_credentials WHERE id=?", id).Scan(&provider, &sealed); err != nil {
-		tx.Rollback()
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, "", nil, auth.Failure("CREDENTIAL_NOT_FOUND", 404)
+	_, err := database.Transact(ctx, s.db, func(tx *sql.Tx) (struct{}, error) {
+		var provider string
+		var sealed []byte
+		if err := tx.QueryRowContext(ctx, "SELECT provider,secrets FROM dns_credentials WHERE id=$1", id).Scan(&provider, &sealed); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return struct{}{}, auth.Failure("CREDENTIAL_NOT_FOUND", 404)
+			}
+			return struct{}{}, err
 		}
-		return nil, "", nil, err
-	}
-	return tx, provider, sealed, nil
+		return struct{}{}, fn(tx, provider, sealed)
+	})
+	return err
 }
 
 // UpdateCredential renames credentials and replaces the submitted values;
@@ -165,27 +164,23 @@ func (s *Service) UpdateCredential(ctx context.Context, session, id, name string
 	if !valid {
 		return Credential{}, auth.Failure("INVALID_CREDENTIAL_NAME", 400)
 	}
-	tx, provider, sealed, err := s.confirmedCredential(ctx, session, id, password)
+	err := s.confirmedCredential(ctx, session, id, password, func(tx *sql.Tx, provider string, sealed []byte) error {
+		stored, err := s.openSecrets(id, sealed)
+		if err != nil {
+			// Unreadable values must be entered again in full.
+			stored = nil
+		}
+		secrets, err := mergeSecrets(provider, stored, input)
+		if err != nil {
+			return err
+		}
+		if sealed, err = s.sealSecrets(id, secrets); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE dns_credentials SET name=$1,secrets=$2,updated_at=$3 WHERE id=$4", name, sealed, s.now(), id)
+		return err
+	})
 	if err != nil {
-		return Credential{}, err
-	}
-	defer tx.Rollback()
-	stored, err := s.openSecrets(id, sealed)
-	if err != nil {
-		// Unreadable values must be entered again in full.
-		stored = nil
-	}
-	secrets, err := mergeSecrets(provider, stored, input)
-	if err != nil {
-		return Credential{}, err
-	}
-	if sealed, err = s.sealSecrets(id, secrets); err != nil {
-		return Credential{}, err
-	}
-	if _, err = tx.ExecContext(ctx, "UPDATE dns_credentials SET name=?,secrets=?,updated_at=? WHERE id=?", name, sealed, s.now().UnixMilli(), id); err != nil {
-		return Credential{}, err
-	}
-	if err = tx.Commit(); err != nil {
 		return Credential{}, err
 	}
 	return s.credential(ctx, id)
@@ -196,22 +191,24 @@ func (s *Service) DeleteCredential(ctx context.Context, session, id, password st
 	if _, err := s.auth.Authorize(ctx, session); err != nil {
 		return err
 	}
-	tx, _, _, err := s.confirmedCredential(ctx, session, id, password)
-	if err != nil {
+	// The check and the delete run in one serializable transaction, and the
+	// foreign key of certificates backs it: a certificate requested
+	// concurrently either makes this delete fail with CREDENTIAL_IN_USE or
+	// finds the credential gone.
+	return s.confirmedCredential(ctx, session, id, password, func(tx *sql.Tx, _ string, _ []byte) error {
+		var used bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM certificates WHERE dns_credential_id=$1)", id).Scan(&used); err != nil {
+			return err
+		}
+		if used {
+			return auth.Failure("CREDENTIAL_IN_USE", 409)
+		}
+		_, err := tx.ExecContext(ctx, "DELETE FROM dns_credentials WHERE id=$1", id)
+		if database.ForeignKeyViolation(err) {
+			return auth.Failure("CREDENTIAL_IN_USE", 409)
+		}
 		return err
-	}
-	defer tx.Rollback()
-	var used int
-	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM certificates WHERE dns_credential_id=?", id).Scan(&used); err != nil {
-		return err
-	}
-	if used > 0 {
-		return auth.Failure("CREDENTIAL_IN_USE", 409)
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM dns_credentials WHERE id=?", id); err != nil {
-		return err
-	}
-	return tx.Commit()
+	})
 }
 
 // VerifyCredential calls a read-only API of the provider with the stored
@@ -228,7 +225,7 @@ func (s *Service) VerifyCredential(ctx context.Context, session, id string) erro
 	}
 	var provider string
 	var sealed []byte
-	err := s.db.QueryRowContext(ctx, "SELECT provider,secrets FROM dns_credentials WHERE id=?", id).Scan(&provider, &sealed)
+	err := s.db.QueryRowContext(ctx, "SELECT provider,secrets FROM dns_credentials WHERE id=$1", id).Scan(&provider, &sealed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return auth.Failure("CREDENTIAL_NOT_FOUND", 404)
 	}

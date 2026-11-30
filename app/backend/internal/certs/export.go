@@ -92,7 +92,7 @@ type JobState struct {
 func (s *Service) RecordFailure(ctx context.Context, id string, state JobState, code, detail string) {
 	j := job{issued: state.Issued, failures: state.Failures}
 	if state.NotAfter != nil {
-		j.notAfter = sql.NullInt64{Int64: state.NotAfter.UnixMilli(), Valid: true}
+		j.notAfter = sql.NullTime{Time: *state.NotAfter, Valid: true}
 	}
 	s.recordFailure(ctx, id, j, &issueFailure{code: code, detail: detail})
 }
@@ -113,8 +113,8 @@ func (s *Service) Precheck(ctx context.Context) (dns01.WrapPreCheckFunc, func(do
 	return s.precheck(t), t.Present
 }
 
-// Timestamp formats Unix milliseconds as the API does.
-func Timestamp(ms int64) string { return timestamp(ms) }
+// Timestamp formats a time as the API does.
+func Timestamp(t time.Time) string { return timestamp(t) }
 
 // RenewAt is when a certificate valid from notBefore to notAfter renews.
 func RenewAt(notBefore, notAfter time.Time) time.Time { return renewAt(notBefore, notAfter) }

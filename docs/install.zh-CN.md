@@ -2,7 +2,7 @@
 
 [English](install.md) | 简体中文
 
-Veilpost 以 Docker Compose 栈的形式运行在 Linux 主机上，包含两个容器：`backend`（`veilpost-api` 服务及其 SQLite 数据）和 `proxy`（Caddy 与控制台静态文件）。只有代理发布端口；后端通过内部网络上的 Caddy 管理 API 配置代理。两个容器都不挂载 Docker 套接字。
+Veilpost 以 Docker Compose 栈的形式运行在 Linux 主机上，包含三个容器：`backend`（`veilpost-api` 服务）、`database`（PostgreSQL 18，保存控制台数据）和 `proxy`（Caddy 与控制台静态文件）。只有代理发布端口；后端通过内部网络上的 Caddy 管理 API 配置代理。数据库不发布端口，只与后端共享另一个内部网络。所有容器都不挂载 Docker 套接字。
 
 ## 安装
 
@@ -17,7 +17,7 @@ sudo sh veilpost-v0.1.0-install.sh
 
 1. 只安装缺失的软件：带 Compose 插件的 Docker Engine、`curl`、`openssl` 和 `tar`。它读取 `/etc/os-release`，使用发行版软件包（Ubuntu、Fedora、Alpine、Arch、openSUSE）或 Docker 官方软件源（Debian、RHEL、CentOS Stream、Rocky Linux、AlmaLinux）。它从不升级整个系统；在其他发行版上，或没有 root 与 `sudo` 时，会报错退出。
 2. 下载其版本的部署包（`veilpost-VERSION-deploy.tar.gz`），使用前校验其 SHA-256。
-3. 创建安装目录（默认 `/opt/veilpost`），询问控制台 IP 地址（默认 `127.0.0.1`）和端口（默认：从 10000–32767 中随机选取的空闲端口），并以 `0600` 权限写入 `/opt/veilpost/.env`。
+3. 创建安装目录（默认 `/opt/veilpost`），询问控制台 IP 地址（默认 `127.0.0.1`）和端口（默认：从 10000–32767 中随机选取的空闲端口），以 `0600` 权限写入 `/opt/veilpost/.env`，并一同写入数据库网络（`VPN_DATABASE_SUBNET`，默认 `10.250.250.240/29`；可在运行安装脚本时通过环境变量指定其他网段）。它在 `/opt/veilpost/secrets/` 中生成两个随机数据库密码，一个用于后端的角色，一个用于数据库超级用户，并把数据库的访问规则写入 `/opt/veilpost/database-hba.conf`。这些密码从不打印。
 4. 拉取发布版 `compose.yaml` 按摘要固定的镜像，启动栈，并把 `veilpost` 命令安装到 `/usr/local/bin`。
 5. 尚无管理员时，打印一次性初始化链接（15 分钟内有效）并等待；链接过期时打印新链接。打开链接创建管理员，然后在 **账号安全** 中开启两步验证。
 
@@ -69,41 +69,49 @@ sudo sh veilpost-deploy/install.sh
 
 ## 管理命令
 
-| 命令                                       | 用途                                              |
-| ------------------------------------------ | ------------------------------------------------- |
-| `veilpost status`                          | 容器、控制台地址及其是否应答                      |
-| `veilpost logs [-f] [backend\|proxy]`      | 最近的日志                                        |
-| `veilpost start` / `stop` / `restart`      | 启动、停止或重启栈                                |
-| `veilpost setup-token`                     | 打印初始化链接，直到首个管理员创建                |
-| `veilpost admin-create [USERNAME]`         | 在终端中创建管理员                                |
-| `veilpost admin-reset-password USERNAME`   | 替换遗忘的密码并撤销该账号的会话                  |
-| `veilpost admin-reset-two-factor USERNAME` | 移除丢失的两步验证并撤销该账号的会话              |
-| `veilpost set-ip IP`                       | 在本机的另一个 IP 地址上提供控制台                |
-| `veilpost set-port PORT\|random`           | 在另一个端口上提供控制台（仅限 IP 访问）          |
-| `veilpost bind-domain DOMAIN`              | 只在 443 端口以 `https://DOMAIN` 提供控制台       |
-| `veilpost unbind-domain`                   | 移除域名并恢复 IP 访问                            |
-| `veilpost ca-fingerprint`                  | 内部 CA 的指纹（仅限非回环 IP；绑定域名时不适用） |
-| `veilpost upgrade VERSION`                 | 安装另一个版本的部署文件和镜像                    |
-| `veilpost version`                         | 已安装的版本                                      |
+| 命令                                            | 用途                                              |
+| ----------------------------------------------- | ------------------------------------------------- |
+| `veilpost status`                               | 容器、控制台地址及其是否应答                      |
+| `veilpost logs [-f] [backend\|proxy\|database]` | 最近的日志                                        |
+| `veilpost start` / `stop` / `restart`           | 启动、停止或重启栈                                |
+| `veilpost setup-token`                          | 打印初始化链接，直到首个管理员创建                |
+| `veilpost admin-create [USERNAME]`              | 在终端中创建管理员                                |
+| `veilpost admin-reset-password USERNAME`        | 替换遗忘的密码并撤销该账号的会话                  |
+| `veilpost admin-reset-two-factor USERNAME`      | 移除丢失的两步验证并撤销该账号的会话              |
+| `veilpost set-ip IP`                            | 在本机的另一个 IP 地址上提供控制台                |
+| `veilpost set-port PORT\|random`                | 在另一个端口上提供控制台（仅限 IP 访问）          |
+| `veilpost bind-domain DOMAIN`                   | 只在 443 端口以 `https://DOMAIN` 提供控制台       |
+| `veilpost unbind-domain`                        | 移除域名并恢复 IP 访问                            |
+| `veilpost ca-fingerprint`                       | 内部 CA 的指纹（仅限非回环 IP；绑定域名时不适用） |
+| `veilpost upgrade VERSION`                      | 安装另一个版本的部署文件和镜像                    |
+| `veilpost version`                              | 已安装的版本                                      |
 
 管理员命令从终端无回显读取密码，或从标准输入读取一行；密码从不出现在参数或环境变量中。用户名为 3–64 位 ASCII 字母、数字、点、下划线或连字符；密码至少 12 个字符。后端操作以 `veilpost-api` 命令在后端容器内运行。
 
-`veilpost upgrade v0.2.0` 下载该版本的部署包，按该版本的 `SHA256SUMS` 校验，替换 `compose.yaml` 和 `veilpost` 脚本，拉取固定的镜像并重建栈。`.env` 和数据卷保持不变。
+`veilpost upgrade v0.2.0` 下载该版本的部署包，按该版本的 `SHA256SUMS` 校验，替换 `compose.yaml`、`database-init.sh` 和 `veilpost` 脚本，拉取固定的镜像并重建栈。`.env`、数据库密码和数据卷保持不变。如果某个版本改用另一个 PostgreSQL 主版本，需要导出并恢复数据库，`upgrade` 不会执行这一步。
+
+安装脚本、`veilpost start` 和 `veilpost upgrade` 在使用数据库密码之前会检查 `secrets/`，`veilpost status` 也会检查它：它必须是目录而非符号链接、属于安装目录的所有者、权限为 `0700`。若目录属于当前用户，则直接修正权限，否则停止。`status` 只检查该目录，不检查密码文件。若数据库数据卷已存在而某个密码文件缺失，安装脚本、`start` 和 `upgrade` 会在做出任何更改之前停止，并提示从备份恢复 `secrets/`，因为新密码会使后端无法登录现有数据库。密码只写入一次，经由 `secrets/` 中的临时文件写入，从不覆盖已有文件。
 
 ## 文件与数据
 
-| 路径或数据卷          | 内容                                                                                                                |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `/opt/veilpost/.env`  | `COMPOSE_PROJECT_NAME`、`VPN_ACCESS_IP`、`VPN_ACCESS_PORT`；权限 `0600`                                             |
-|                       | 绑定域名时还有 `VPN_ACCESS_DOMAIN`、`VPN_ACCESS_PORT=443` 和 `VPN_ACCESS_IP_PORT`（`unbind-domain` 恢复的 IP 端口） |
-| `compose.yaml`        | 栈定义，两个镜像均按摘要固定                                                                                        |
-| `veilpost`            | 管理脚本                                                                                                            |
-| `proxy-ca.crt`        | 内部 CA 根证书的公开副本，`veilpost` 用它检查控制台                                                                 |
-| `backend-data` 数据卷 | SQLite 数据库和 `master.key`                                                                                        |
-| `proxy-data` 数据卷   | 内部 CA 及代理的证书                                                                                                |
+| 路径或数据卷           | 内容                                                                                                                                                                                                                                                                                       |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/opt/veilpost/.env`   | `COMPOSE_PROJECT_NAME`、`VPN_ACCESS_IP`、`VPN_ACCESS_PORT`、`VPN_DATABASE_SUBNET`；权限 `0600`                                                                                                                                                                                             |
+|                        | 绑定域名时还有 `VPN_ACCESS_DOMAIN`、`VPN_ACCESS_PORT=443` 和 `VPN_ACCESS_IP_PORT`（`unbind-domain` 恢复的 IP 端口）                                                                                                                                                                        |
+| `compose.yaml`         | 栈定义，所有镜像均按摘要固定                                                                                                                                                                                                                                                               |
+| `database-init.sh`     | 在 `database-data` 数据卷为空时创建数据库角色和数据库；权限 `0644`                                                                                                                                                                                                                         |
+| `secrets/`             | 权限 `0700`；存放 `database-password`（后端角色的密码，由后端读取，数据库只在初始化时设置一次）和 `database-superuser-password`（数据库超级用户的密码，只由数据库读取）。两个文件的权限都是 `0644`，以便容器内的用户通过绑定挂载读取它们，而权限为 `0700` 的目录会阻止主机上的其他用户访问 |
+| `database-hba.conf`    | 数据库的访问规则，每次启动前根据 `VPN_DATABASE_SUBNET` 重写，并以只读方式挂载；权限 `0644`，以便数据库的用户读取（其中不含机密）                                                                                                                                                           |
+| `veilpost`             | 管理脚本                                                                                                                                                                                                                                                                                   |
+| `proxy-ca.crt`         | 内部 CA 根证书的公开副本，`veilpost` 用它检查控制台                                                                                                                                                                                                                                        |
+| `database-data` 数据卷 | PostgreSQL 数据库                                                                                                                                                                                                                                                                          |
+| `backend-data` 数据卷  | `master.key`，用于加密数据库中保存的机密                                                                                                                                                                                                                                                   |
+| `proxy-data` 数据卷    | 内部 CA 及代理的证书                                                                                                                                                                                                                                                                       |
 
-请在栈停止时（`veilpost stop`）备份 `backend-data` 数据卷；数据库和 `master.key` 必须一起保存。切勿对安装执行 `docker compose down -v`：它会删除两个数据卷。
+后端以 `veilpost` 角色登录数据库；该角色拥有 `veilpost` 数据库，没有其他权限。超级用户 `postgres` 无法通过网络登录；恢复时只能在容器内使用，即在 `/opt/veilpost` 中运行 `docker compose exec database psql -U postgres`。超级用户有自己的密码，后端永远看不到它。数据库每次启动时都从只读的 `database-hba.conf` 加载访问规则，因此规则从不依赖数据卷，即使首次初始化中途被打断也是如此。密码、访问规则和 `database-init.sh` 都以只读方式挂载并带有 SELinux 标签，因此栈在强制启用 SELinux 的主机上同样可以运行。
 
-容器使用内部网络 `10.250.250.248/29`。若它与主机的某个网络冲突，请在 `.env` 中设置 `VPN_CONTROL_SUBNET`、`VPN_PROXY_ADDRESS` 和 `VPN_BACKEND_ADDRESS`（两个地址都须在该网段内），然后在 `/opt/veilpost` 中运行 `docker compose down`（切勿加 `-v`）和 `veilpost start`。
+请在栈停止时（`veilpost stop`）备份：`database-data` 和 `backend-data` 数据卷以及 `secrets/` 必须一起保存，因为数据库中保存的机密只能用 `master.key` 解密。切勿对安装执行 `docker compose down -v`：它会删除这些数据卷。
+
+容器使用内部网络 `10.250.250.248/29`（代理与后端）和 `10.250.250.240/29`（后端与数据库）。若前者与主机的某个网络冲突，请在 `.env` 中设置 `VPN_CONTROL_SUBNET`、`VPN_PROXY_ADDRESS` 和 `VPN_BACKEND_ADDRESS`（两个地址都须在该网段内），然后在 `/opt/veilpost` 中运行 `docker compose down`（切勿加 `-v`）和 `veilpost start`。数据库只允许后端从 `VPN_DATABASE_SUBNET` 指定的网段登录。若该网段冲突，请在 `.env` 中修改它，在 `/opt/veilpost` 中运行 `docker compose down`（切勿加 `-v`），再运行 `veilpost start`，它会相应地重写 `database-hba.conf`。
 
 后端只为证书发出外部请求（ACME 和 DNS 服务商 API）。[后端配置与数据](../app/backend/README.zh-CN.md)

@@ -53,11 +53,11 @@ type DockerPoll struct {
 
 type dockerRow struct {
 	sources, id, source, status, failure sql.NullString
-	updated                              sql.NullInt64
+	updated                              sql.NullTime
 }
 
-func dockerStatus(status string, updated int64, now time.Time) string {
-	elapsed := now.Sub(time.UnixMilli(updated))
+func dockerStatus(status string, updated time.Time, now time.Time) string {
+	elapsed := now.Sub(updated)
 	switch {
 	case status == "queued" && elapsed > dockerQueueLifetime:
 		return "expired"
@@ -78,8 +78,8 @@ func (row dockerRow) view(now time.Time) (*DockerNode, error) {
 	if row.id.Valid {
 		result.Job = &DockerInstallView{
 			DockerInstall: DockerInstall{ID: row.id.String, Source: row.source.String},
-			Status:        dockerStatus(row.status.String, row.updated.Int64, now),
-			UpdatedAt:     timestamp(row.updated.Int64),
+			Status:        dockerStatus(row.status.String, row.updated.Time, now),
+			UpdatedAt:     timestamp(row.updated.Time),
 			Error:         row.failure.String,
 		}
 	}
@@ -131,12 +131,12 @@ func (s *Service) recordDockerPoll(ctx context.Context, nodeID string, input *Do
 		}
 	}
 	if sources == "[]" {
-		if _, err := s.db.ExecContext(ctx, "UPDATE node_docker SET sources='[]' WHERE node_id=? AND sources<>'[]'", nodeID); err != nil {
+		if _, err := s.db.ExecContext(ctx, "UPDATE node_docker SET sources='[]' WHERE node_id=$1 AND sources<>'[]'", nodeID); err != nil {
 			return "", err
 		}
 	} else {
 		if _, err := s.db.ExecContext(ctx, `INSERT INTO node_docker(node_id,sources)
- SELECT id,? FROM nodes WHERE id=? AND status='active'
+ SELECT id,$1 FROM nodes WHERE id=$2 AND status='active'
  ON CONFLICT(node_id) DO UPDATE SET sources=excluded.sources WHERE node_docker.sources<>excluded.sources`,
 			sources, nodeID); err != nil {
 			return "", err
@@ -144,10 +144,10 @@ func (s *Service) recordDockerPoll(ctx context.Context, nodeID string, input *Do
 	}
 	if input != nil && input.Result != nil {
 		result := input.Result
-		if _, err := s.db.ExecContext(ctx, `UPDATE node_docker SET job_status=?,job_at=?,job_error=?
- WHERE node_id=? AND job_id=? AND job_status='running'
+		if _, err := s.db.ExecContext(ctx, `UPDATE node_docker SET job_status=$1,job_at=$2,job_error=$3
+ WHERE node_id=$4 AND job_id=$5 AND job_status='running'
  AND EXISTS (SELECT 1 FROM nodes WHERE id=node_id AND status='active')`,
-			result.Status, s.now().UnixMilli(), result.Error, nodeID, result.ID); err != nil {
+			result.Status, s.now(), result.Error, nodeID, result.ID); err != nil {
 			return "", err
 		}
 	}
@@ -165,11 +165,12 @@ func (s *Service) claimDockerInstall(ctx context.Context, nodeID, sources string
 	}
 	now := s.now()
 	var job DockerInstall
-	err := s.db.QueryRowContext(ctx, `UPDATE node_docker SET job_status='running',job_at=?
- WHERE node_id=? AND job_status='queued' AND job_at>=?
- AND EXISTS (SELECT 1 FROM json_each(?) WHERE value=job_source)
+	// One UPDATE claims the job, so of two concurrent polls only one sees it.
+	err := s.db.QueryRowContext(ctx, `UPDATE node_docker SET job_status='running',job_at=$1
+ WHERE node_id=$2 AND job_status='queued' AND job_at>=$3
+ AND EXISTS (SELECT 1 FROM jsonb_array_elements_text($4::jsonb) AS advertised(value) WHERE advertised.value=job_source)
  AND EXISTS (SELECT 1 FROM nodes WHERE id=node_id AND status='active')
- RETURNING job_id,job_source`, now.UnixMilli(), nodeID, now.Add(-dockerQueueLifetime).UnixMilli(), sources).
+ RETURNING job_id,job_source`, now, nodeID, now.Add(-dockerQueueLifetime), sources).
 		Scan(&job.ID, &job.Source)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -186,41 +187,36 @@ func (s *Service) QueueDockerInstall(ctx context.Context, session, nodeID, sourc
 	if !dockerSourcePattern.MatchString(source) {
 		return Node{}, auth.Failure("REQUEST_FAILED", 400)
 	}
-	tx, status, err := s.confirmedStatus(ctx, session, nodeID, password)
+	_, err := confirmed(ctx, s, session, nodeID, password, func(tx *sql.Tx, status string) (struct{}, error) {
+		if status != "active" {
+			return struct{}{}, auth.Failure("DOCKER_SOURCE_UNAVAILABLE", 409)
+		}
+		now := s.now()
+		var lastSeen sql.NullTime
+		var row dockerRow
+		err := tx.QueryRowContext(ctx, `SELECT n.last_seen_at,d.sources,d.job_status,d.job_at
+ FROM nodes n LEFT JOIN node_docker d ON d.node_id=n.id WHERE n.id=$1`, nodeID).
+			Scan(&lastSeen, &row.sources, &row.status, &row.updated)
+		if err != nil {
+			return struct{}{}, err
+		}
+		view, err := row.view(now)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if !lastSeen.Valid || now.Sub(lastSeen.Time) > OnlineWindow ||
+			view == nil || !slices.Contains(view.Sources, source) {
+			return struct{}{}, auth.Failure("DOCKER_SOURCE_UNAVAILABLE", 409)
+		}
+		switch dockerStatus(row.status.String, row.updated.Time, now) {
+		case "queued", "running":
+			return struct{}{}, auth.Failure("DOCKER_INSTALL_BUSY", 409)
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE node_docker SET job_id=$1,job_source=$2,job_status='queued',job_at=$3,job_error=NULL
+ WHERE node_id=$4`, randomToken(16), source, now, nodeID)
+		return struct{}{}, err
+	})
 	if err != nil {
-		return Node{}, err
-	}
-	defer tx.Rollback()
-	if status != "active" {
-		return Node{}, auth.Failure("DOCKER_SOURCE_UNAVAILABLE", 409)
-	}
-
-	now := s.now()
-	var lastSeen sql.NullInt64
-	var row dockerRow
-	err = tx.QueryRowContext(ctx, `SELECT n.last_seen_at,d.sources,d.job_status,d.job_at
- FROM nodes n LEFT JOIN node_docker d ON d.node_id=n.id WHERE n.id=?`, nodeID).
-		Scan(&lastSeen, &row.sources, &row.status, &row.updated)
-	if err != nil {
-		return Node{}, err
-	}
-	view, err := row.view(now)
-	if err != nil {
-		return Node{}, err
-	}
-	if !lastSeen.Valid || now.Sub(time.UnixMilli(lastSeen.Int64)) > OnlineWindow ||
-		view == nil || !slices.Contains(view.Sources, source) {
-		return Node{}, auth.Failure("DOCKER_SOURCE_UNAVAILABLE", 409)
-	}
-	switch dockerStatus(row.status.String, row.updated.Int64, now) {
-	case "queued", "running":
-		return Node{}, auth.Failure("DOCKER_INSTALL_BUSY", 409)
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE node_docker SET job_id=?,job_source=?,job_status='queued',job_at=?,job_error=NULL
- WHERE node_id=?`, randomToken(16), source, now.UnixMilli(), nodeID); err != nil {
-		return Node{}, err
-	}
-	if err = tx.Commit(); err != nil {
 		return Node{}, err
 	}
 	s.notify(nodeID)

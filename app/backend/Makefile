@@ -24,8 +24,10 @@ dev-start dev-stop dev-restart dev-status dev-logs:
 native-start native-stop native-restart native-status native-logs:
 	@$(GO) run ./cmd/dev-control --stack $(patsubst native-%,%,$@)
 
+# Go tests need a real PostgreSQL: the wrapper starts a disposable one, or
+# reuses the database of an enclosing `make test`.
 test:
-	$(GO) test -race ./...
+	python3 ../../scripts/test-database.py -- $(GO) test -race ./...
 
 vet:
 	$(GO) vet ./...

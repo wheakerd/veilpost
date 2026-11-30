@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 MANAGER = ROOT / 'deploy/veilpost'
 INSTALLER = ROOT / 'deploy/install.sh'
 TOOLS = ('awk', 'sed', 'grep', 'od', 'tr', 'mktemp', 'chmod', 'mv', 'cp', 'rm', 'mkdir', 'cat', 'tail',
-         'sleep', 'date', 'openssl', 'tar', 'env', 'stty', 'printf', 'pwd', 'sort')
+         'sleep', 'date', 'openssl', 'tar', 'env', 'stty', 'printf', 'pwd', 'sort', 'ls', 'ln')
 
 FAKE_DOCKER = r'''#!/bin/sh
 printf '%s\n' "$*" >> "$STATE/docker"
@@ -35,6 +35,7 @@ info) exit 0 ;;
     sed -n "${n}p" "$STATE/events"
     ;;
 *' up -d '*) exit "${UP_RESULT:-0}" ;;
+'volume inspect '*) exit "${VOLUME_RESULT:-1}" ;;
 *' exec -T backend '*)
     cat > "$STATE/stdin"
     echo 'Account created.'
@@ -171,7 +172,7 @@ class SettingsTests(ScriptTest):
     def test_settings_file_is_private_and_rewritten_in_place(self):
         directory = self.root / 'install'
         directory.mkdir()
-        self.ok('dir=$1; env_file=$1/.env; write_env veilpost 127.0.0.1 23456; env_set VPN_ACCESS_PORT 24000',
+        self.ok('dir=$1; env_file=$1/.env; write_env veilpost 127.0.0.1 23456 10.250.250.240/29; env_set VPN_ACCESS_PORT 24000',
                 str(directory))
         env = directory / '.env'
         self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o600)
@@ -555,7 +556,7 @@ class InstallerTests(ScriptTest):
     def bundle(self):
         bundle = self.root / 'bundle'
         bundle.mkdir(exist_ok=True)
-        for name in ('install.sh', 'veilpost', 'compose.yaml'):
+        for name in ('install.sh', 'veilpost', 'compose.yaml', 'database-init.sh'):
             shutil.copy(ROOT / 'deploy' / name, bundle / name)
         return bundle
 
@@ -572,15 +573,41 @@ class InstallerTests(ScriptTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         env = target / '.env'
         self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o600)
-        self.assertEqual(env.read_text().splitlines()[1:], ['COMPOSE_PROJECT_NAME=veilpost-test', 'VPN_ACCESS_IP=127.0.0.1', 'VPN_ACCESS_PORT=23456'])
+        self.assertEqual(env.read_text().splitlines()[1:], ['COMPOSE_PROJECT_NAME=veilpost-test', 'VPN_ACCESS_IP=127.0.0.1', 'VPN_ACCESS_PORT=23456',
+                                                            'VPN_DATABASE_SUBNET=10.250.250.240/29'])
         self.assertTrue(os.access(target / 'veilpost', os.X_OK))
         self.assertEqual((target / 'compose.yaml').read_text(), (ROOT / 'deploy/compose.yaml').read_text())
+        self.assertEqual((target / 'database-init.sh').read_text(), (ROOT / 'deploy/database-init.sh').read_text())
+        self.assertEqual(stat.S_IMODE((target / 'database-init.sh').stat().st_mode), 0o644)
+        # The database password: written once, readable through the bind
+        # mounts, reachable on the host only through the 0700 directory.
+        secrets = target / 'secrets'
+        self.assertEqual(stat.S_IMODE(secrets.stat().st_mode), 0o700)
+        for name in ('database-password', 'database-superuser-password'):
+            password = secrets / name
+            self.assertEqual(stat.S_IMODE(password.stat().st_mode), 0o644)
+            self.assertRegex(password.read_text(), r'^[0-9a-f]{64}\n$')
+            self.assertNotIn(password.read_text().strip(), result.stdout + result.stderr)
+        self.assertIn('10.250.250.240/29', (target / 'database-hba.conf').read_text())
         commands = [line for line in self.trace('docker') if 'compose' in line]
         self.assertTrue(any(line.endswith('pull --quiet --policy missing') for line in commands))
         self.assertTrue(any(line.endswith('up -d --wait --wait-timeout 180') for line in commands))
         self.assertIn('setup#token=install-fixture', result.stdout)
         self.assertIn('The administrator was created', result.stdout)
         self.assertIn(f'Run the manager as {target}/veilpost', result.stdout)
+
+    def test_reinstall_with_a_database_but_without_its_passwords_stops(self):
+        target = self.root / 'veilpost'
+        target.mkdir()
+        (target / '.env').write_text('COMPOSE_PROJECT_NAME=veilpost-test\nVPN_ACCESS_IP=127.0.0.1\nVPN_ACCESS_PORT=24555\n')
+        result = self.install('--dir', str(target), VPN_SETUP_WAIT='false', VOLUME_RESULT='0')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('veilpost-test_database-data exists', result.stderr)
+        self.assertIn('restore secrets/ from a backup', result.stderr)
+        # Nothing was installed or generated.
+        self.assertFalse((target / 'compose.yaml').exists())
+        self.assertFalse((target / 'secrets').exists())
+        self.assertFalse(any(' up -d ' in line for line in self.trace('docker')))
 
     def test_reinstall_keeps_the_settings(self):
         target = self.root / 'veilpost'
@@ -590,6 +617,11 @@ class InstallerTests(ScriptTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('Keeping the settings', result.stdout)
         self.assertIn('VPN_ACCESS_PORT=24555', (target / '.env').read_text())
+        # The database volume keeps its password, so a reinstall keeps the file.
+        password = (target / 'secrets/database-password').read_text()
+        result = self.install('--dir', str(target), VPN_SETUP_WAIT='false')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((target / 'secrets/database-password').read_text(), password)
 
     def test_reinstall_keeps_a_bound_domain(self):
         target = self.root / 'veilpost'
@@ -599,7 +631,8 @@ class InstallerTests(ScriptTest):
         (target / '.env').write_text(settings)
         result = self.install('--dir', str(target), VPN_SETUP_WAIT='false')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((target / '.env').read_text(), settings)
+        # The settings stay; an older file gains the database subnet in use.
+        self.assertEqual((target / '.env').read_text(), settings + 'VPN_DATABASE_SUBNET=10.250.250.240/29\n')
         self.assertIn('Starting Veilpost on https://console.example.com', result.stdout)
         self.assertNotIn('internal CA', result.stdout)
         self.assertTrue(any('--resolve console.example.com:443:192.0.2.10' in line for line in self.trace('curl')))
@@ -625,6 +658,131 @@ class InstallerTests(ScriptTest):
                                 capture_output=True, text=True, input='')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('use the installer of a release', result.stderr)
+
+
+class DatabaseFileTests(ScriptTest):
+    def ready(self, directory):
+        """An installation whose database files exist, as install.sh leaves them."""
+        self.ok('dir=$1; env_file=$1/.env; load_settings; ensure_database_files', str(directory))
+
+    def test_passwords_and_rules_are_written_once(self):
+        directory = self.installation(extra='VPN_DATABASE_SUBNET=10.9.8.0/29\n')
+        self.ready(directory)
+        secrets = directory / 'secrets'
+        self.assertEqual(stat.S_IMODE(secrets.stat().st_mode), 0o700)
+        passwords = {}
+        for name in ('database-password', 'database-superuser-password'):
+            path = secrets / name
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+            self.assertRegex(path.read_text(), r'^[0-9a-f]{64}\n$')
+            passwords[name] = path.read_text()
+        self.assertNotEqual(passwords['database-password'], passwords['database-superuser-password'])
+        self.assertEqual(sorted(path.name for path in secrets.iterdir()), sorted(passwords))
+        hba = (directory / 'database-hba.conf').read_text()
+        self.assertIn('host    veilpost  veilpost  10.9.8.0/29  scram-sha-256\n', hba)
+        self.ok('dir=$1; env_file=$1/.env; load_settings; ensure_database_files', str(directory))
+        for name, value in passwords.items():
+            self.assertEqual((secrets / name).read_text(), value, name)
+        (secrets / 'database-password').write_text('')
+        result = self.library('dir=$1; env_file=$1/.env; load_settings; ensure_database_files', str(directory))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not a regular, non-empty file', result.stderr)
+
+    def test_the_subnet_is_saved_and_validated(self):
+        directory = self.installation()
+        self.ready(directory)
+        self.assertIn('VPN_DATABASE_SUBNET=10.250.250.240/29', (directory / '.env').read_text())
+        for value in ('10.250.250.240/29', '192.168.0.0/16', '10.0.0.1/32'):
+            self.assertEqual(self.library('valid_subnet "$1"', value).returncode, 0, value)
+        for value in ('', '10.0.0.0', '10.0.0.0/33', '10.0.0/8', '10.0.0.256/8', '010.0.0.0/8', '10.0.0.0/08', 'fd00::/8', '10.0.0.0/8 x'):
+            self.assertNotEqual(self.library('valid_subnet "$1"', value).returncode, 0, value)
+        bad = self.root / 'bad'
+        bad.mkdir()
+        (bad / '.env').write_text('COMPOSE_PROJECT_NAME=veilpost-test\nVPN_ACCESS_IP=127.0.0.1\nVPN_ACCESS_PORT=23456\nVPN_DATABASE_SUBNET=all\n')
+        result = self.library('dir=$1; env_file=$1/.env; load_settings', str(bad))
+        self.assertIn('Invalid VPN_DATABASE_SUBNET', result.stderr)
+
+    def test_status_fixes_the_mode_of_secrets(self):
+        directory = self.installation()
+        self.ready(directory)
+        secrets = directory / 'secrets'
+        secrets.chmod(0o755)
+        result = self.manage(directory, 'status')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Fixed the mode of', result.stdout)
+        self.assertEqual(stat.S_IMODE(secrets.stat().st_mode), 0o700)
+        self.assertNotIn('Fixed the mode', self.manage(directory, 'status').stdout)
+
+    def test_unsafe_secrets_stop_every_command(self):
+        directory = self.installation()
+        self.ready(directory)
+        secrets = directory / 'secrets'
+        # A directory of another user, or one whose mode this user cannot fix.
+        foreign = 'owner_of() { case "$1" in */secrets) echo 4242 ;; *) echo 1000 ;; esac; }; effective_uid() { echo 1000; }'
+        result = self.library(f'dir=$1; {foreign}; validate_secrets', str(directory))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('does not belong to the owner of', result.stderr)
+        secrets.chmod(0o750)
+        result = self.library('dir=$1; chmod() { return 1; }; validate_secrets', str(directory))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('must be mode 0700', result.stderr)
+        secrets.chmod(0o700)
+        # A symbolic link is refused before anything is read through it.
+        moved = self.root / 'elsewhere'
+        secrets.rename(moved)
+        secrets.symlink_to(moved)
+        for command in ('status', 'start'):
+            result = self.manage(directory, command)
+            self.assertNotEqual(result.returncode, 0, command)
+            self.assertIn('is a symbolic link', result.stderr, command)
+        self.assertFalse(any('up -d' in line for line in self.trace('docker')))
+
+    def test_a_password_is_never_replaced(self):
+        directory = self.installation()
+        (directory / 'secrets').mkdir(mode=0o700)
+        existing = directory / 'secrets/database-password'
+        existing.write_text('restored-from-a-backup\n')
+        self.ready(directory)
+        self.assertEqual(existing.read_text(), 'restored-from-a-backup\n')
+        self.assertEqual([path.name for path in (directory / 'secrets').iterdir() if path.name.startswith('.')], [])
+
+    def test_an_existing_database_volume_needs_its_passwords(self):
+        # The volume was initialized with the old passwords; new ones would
+        # lock the backend out, so nothing changes.
+        directory = self.installation()
+        compose = (directory / 'compose.yaml').read_text()
+        for command in ('start', 'status'):
+            result = self.manage(directory, command, VOLUME_RESULT='0')
+            if command == 'start':
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('restore secrets/ from a backup', result.stderr)
+        self.assertFalse((directory / 'secrets').exists())
+        result = self.manage(directory, 'upgrade', 'v0.2.0', VOLUME_RESULT='0')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('restore secrets/ from a backup', result.stderr)
+        self.assertFalse(any('releases/download' in line for line in self.trace('curl')))
+        self.assertEqual((directory / 'compose.yaml').read_text(), compose)
+        self.assertFalse((directory / 'secrets').exists())
+        # With the volume gone, a start creates new passwords.
+        self.assertEqual(self.manage(directory, 'start').returncode, 0)
+        self.assertTrue((directory / 'secrets/database-password').is_file())
+
+    def test_upgrade_checks_the_secrets_before_downloading(self):
+        text = MANAGER.read_text()
+        upgrade = text[text.index('upgrade() {'):text.index('# install_files SOURCE')]
+        self.assertLess(upgrade.index('require_existing_secrets'), upgrade.index('curl'))
+        self.assertLess(upgrade.index('install_files'), upgrade.index('start_stack'))
+        self.assertIn('database-init.sh', upgrade)
+        start = text[text.index('start_stack() {'):text.index('# apply_access')]
+        self.assertLess(start.index('require_existing_secrets'), start.index('ensure_database_files'))
+        self.assertLess(start.index('ensure_database_files'), start.index('compose up'))
+
+    def test_logs_of_the_database(self):
+        directory = self.installation()
+        result = self.manage(directory, 'logs', 'database')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any(line.endswith('logs --tail 100 database') for line in self.trace('docker')))
+        self.assertNotEqual(self.manage(directory, 'logs', 'other').returncode, 0)
 
 
 if __name__ == '__main__':

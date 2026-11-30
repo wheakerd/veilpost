@@ -5,121 +5,121 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 	"unicode/utf8"
 
-	_ "modernc.org/sqlite"
+	"github.com/wheakerd/veilpost/app/backend/internal/database"
 )
 
-// migrations[i] upgrades the schema from user_version i to i+1. Append new
-// steps; never edit a released one.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6}
+// migrations[i] upgrades the schema from version i to i+1. Append new steps;
+// never edit a released one.
+var migrations = []string{schemaV1}
 
+// schemaV1 is the whole schema of the first release. Timestamps are
+// timestamptz in UTC; binary values are bytea; settings, Docker sources and
+// certificate names are JSON text.
+//
+//   - Authentication: accounts, sessions, pending two-step setups, recovery
+//     codes, rate-limit buckets and first-run setup tokens (setup.go).
+//     Tokens and codes are stored only as SHA-256 hashes.
+//   - Nodes: only their Ed25519 public key; enrollment tokens as SHA-256
+//     hashes; agent_nonces remembers signed-request nonces until their
+//     timestamp falls outside the accepted clock skew.
+//   - The software store: a row exists only while an app is installed;
+//     sensitive settings are sealed with master.key (internal/apps).
+//   - DNS provider credentials, ACME accounts and certificates
+//     (internal/certs): secrets, ACME account and EAB keys and certificate
+//     private keys are sealed with master.key; certificate_pem holds only
+//     the public chain. A credential referenced by a certificate cannot be
+//     deleted.
 const schemaV1 = `
-CREATE TABLE IF NOT EXISTS users (
- id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
- totp_secret BLOB, last_totp_step INTEGER NOT NULL DEFAULT -1
+CREATE TABLE users (
+ id text PRIMARY KEY, username text NOT NULL UNIQUE, password_hash text NOT NULL,
+ totp_secret bytea, last_totp_step bigint NOT NULL DEFAULT -1
 );
-CREATE TABLE IF NOT EXISTS sessions (
- token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
- status TEXT NOT NULL CHECK(status IN ('authenticated','mfa_required')), expires_at INTEGER NOT NULL
+CREATE TABLE sessions (
+ token_hash text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ status text NOT NULL CHECK(status IN ('authenticated','mfa_required')), expires_at timestamptz NOT NULL
 );
-CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
-CREATE TABLE IF NOT EXISTS setups (
- id TEXT PRIMARY KEY, session_hash TEXT NOT NULL UNIQUE REFERENCES sessions(token_hash) ON DELETE CASCADE,
- secret BLOB NOT NULL, expires_at INTEGER NOT NULL
+CREATE INDEX sessions_user ON sessions(user_id);
+CREATE INDEX sessions_expiry ON sessions(expires_at);
+CREATE TABLE setups (
+ id text PRIMARY KEY, session_hash text NOT NULL UNIQUE REFERENCES sessions(token_hash) ON DELETE CASCADE,
+ secret bytea NOT NULL, expires_at timestamptz NOT NULL
 );
-CREATE TABLE IF NOT EXISTS recovery_codes (
- user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, code_hash TEXT NOT NULL,
+CREATE INDEX setups_expiry ON setups(expires_at);
+CREATE TABLE recovery_codes (
+ user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE, code_hash text NOT NULL,
  PRIMARY KEY(user_id,code_hash)
 );
-CREATE TABLE IF NOT EXISTS attempts (bucket TEXT PRIMARY KEY, count INTEGER NOT NULL, expires_at INTEGER NOT NULL);
-`
+CREATE TABLE attempts (bucket text PRIMARY KEY, count integer NOT NULL, expires_at timestamptz NOT NULL);
+CREATE INDEX attempts_expiry ON attempts(expires_at);
+CREATE TABLE setup_tokens (token_hash text PRIMARY KEY, expires_at timestamptz NOT NULL);
+CREATE INDEX setup_tokens_expiry ON setup_tokens(expires_at);
 
-// schemaV2 adds node registration and the agent control channel. Nodes keep
-// only their Ed25519 public key; enrollment tokens are stored as SHA-256
-// hashes; agent_nonces remembers signed-request nonces until their timestamp
-// falls outside the accepted clock skew.
-const schemaV2 = `
-CREATE TABLE IF NOT EXISTS nodes (
- id TEXT PRIMARY KEY, name TEXT NOT NULL,
- status TEXT NOT NULL CHECK(status IN ('pending','active','revoked')),
- public_key BLOB, agent_version TEXT, config_version INTEGER NOT NULL DEFAULT 0,
- created_at INTEGER NOT NULL, enrolled_at INTEGER, revoked_at INTEGER, last_seen_at INTEGER
+CREATE TABLE nodes (
+ id text PRIMARY KEY, name text NOT NULL,
+ status text NOT NULL CHECK(status IN ('pending','active','revoked')),
+ public_key bytea, agent_version text, config_version bigint NOT NULL DEFAULT 0,
+ created_at timestamptz NOT NULL, enrolled_at timestamptz, revoked_at timestamptz, last_seen_at timestamptz
 );
-CREATE UNIQUE INDEX IF NOT EXISTS nodes_public_key ON nodes(public_key) WHERE public_key IS NOT NULL;
-CREATE TABLE IF NOT EXISTS node_enrollments (
- token_hash TEXT PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
- expires_at INTEGER NOT NULL, used_at INTEGER
+CREATE UNIQUE INDEX nodes_public_key ON nodes(public_key) WHERE public_key IS NOT NULL;
+CREATE TABLE node_enrollments (
+ token_hash text PRIMARY KEY, node_id text NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+ expires_at timestamptz NOT NULL, used_at timestamptz
 );
-CREATE INDEX IF NOT EXISTS node_enrollments_node ON node_enrollments(node_id);
-CREATE INDEX IF NOT EXISTS node_enrollments_expiry ON node_enrollments(expires_at);
-CREATE TABLE IF NOT EXISTS agent_nonces (
- node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL,
+CREATE INDEX node_enrollments_node ON node_enrollments(node_id);
+CREATE INDEX node_enrollments_expiry ON node_enrollments(expires_at);
+CREATE TABLE agent_nonces (
+ node_id text NOT NULL REFERENCES nodes(id) ON DELETE CASCADE, nonce text NOT NULL, expires_at timestamptz NOT NULL,
  PRIMARY KEY(node_id,nonce)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS agent_nonces_expiry ON agent_nonces(expires_at);
-`
-
-// schemaV3 adds the software store. A row exists only while an app is
-// installed; settings is JSON whose sensitive values are sealed with
-// master.key (see internal/apps).
-const schemaV3 = `
-CREATE TABLE IF NOT EXISTS installed_apps (
- app_id TEXT PRIMARY KEY, version TEXT NOT NULL, settings TEXT NOT NULL,
- installed_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
-`
-
-// schemaV4 adds DNS provider credentials, ACME accounts and certificates
-// (internal/certs). secrets, ACME account keys, EAB keys and certificate
-// private keys are sealed with master.key; certificate_pem holds only the
-// public chain. A credential referenced by a certificate cannot be deleted.
-const schemaV4 = `
-CREATE TABLE IF NOT EXISTS dns_credentials (
- id TEXT PRIMARY KEY, name TEXT NOT NULL,
- provider TEXT NOT NULL CHECK(provider IN ('cloudflare','alidns','tencentcloud','route53')),
- secrets BLOB NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+CREATE INDEX agent_nonces_expiry ON agent_nonces(expires_at);
+CREATE TABLE node_docker (
+ node_id text PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+ sources text NOT NULL DEFAULT '[]',
+ job_id text, job_source text,
+ job_status text CHECK(job_status IN ('queued','running','succeeded','already_installed','failed')),
+ job_at timestamptz, job_error text
 );
-CREATE TABLE IF NOT EXISTS acme_accounts (
- id TEXT PRIMARY KEY, directory_url TEXT NOT NULL, email TEXT NOT NULL,
- private_key BLOB NOT NULL, account_url TEXT, eab BLOB, created_at INTEGER NOT NULL,
+
+CREATE TABLE installed_apps (
+ app_id text PRIMARY KEY, version text NOT NULL, settings text NOT NULL,
+ installed_at timestamptz NOT NULL, updated_at timestamptz NOT NULL
+);
+
+CREATE TABLE dns_credentials (
+ id text PRIMARY KEY, name text NOT NULL,
+ provider text NOT NULL CHECK(provider IN ('cloudflare','alidns','tencentcloud','route53')),
+ secrets bytea NOT NULL, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL
+);
+CREATE TABLE acme_accounts (
+ id text PRIMARY KEY, directory_url text NOT NULL, email text NOT NULL,
+ private_key bytea NOT NULL, account_url text, eab bytea, created_at timestamptz NOT NULL,
  UNIQUE(directory_url,email)
 );
-CREATE TABLE IF NOT EXISTS certificates (
- id TEXT PRIMARY KEY, domains TEXT NOT NULL, ca_directory TEXT NOT NULL,
- acme_account_id TEXT NOT NULL REFERENCES acme_accounts(id),
- dns_credential_id TEXT NOT NULL REFERENCES dns_credentials(id),
- status TEXT NOT NULL CHECK(status IN ('pending','valid','failed','expired')),
- issuer TEXT, not_before INTEGER, not_after INTEGER, certificate_pem TEXT, private_key BLOB,
- last_error TEXT, last_error_detail TEXT, last_error_at INTEGER, failures INTEGER NOT NULL DEFAULT 0,
- renew_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+CREATE TABLE certificates (
+ id text PRIMARY KEY, domains text NOT NULL, ca_directory text NOT NULL,
+ acme_account_id text NOT NULL REFERENCES acme_accounts(id),
+ dns_credential_id text NOT NULL REFERENCES dns_credentials(id),
+ status text NOT NULL CHECK(status IN ('pending','valid','failed','expired')),
+ issuer text, not_before timestamptz, not_after timestamptz, certificate_pem text, private_key bytea,
+ last_error text, last_error_detail text, last_error_at timestamptz, failures integer NOT NULL DEFAULT 0,
+ renew_at timestamptz, created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL
 );
-CREATE INDEX IF NOT EXISTS certificates_renew ON certificates(renew_at) WHERE renew_at IS NOT NULL;
-CREATE INDEX IF NOT EXISTS certificates_credential ON certificates(dns_credential_id);
-CREATE INDEX IF NOT EXISTS certificates_account ON certificates(acme_account_id);
+CREATE INDEX certificates_renew ON certificates(renew_at) WHERE renew_at IS NOT NULL;
+CREATE INDEX certificates_credential ON certificates(dns_credential_id);
+CREATE INDEX certificates_account ON certificates(acme_account_id);
 `
 
-const schemaV5 = `
-CREATE TABLE IF NOT EXISTS node_docker (
- node_id TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
- sources TEXT NOT NULL DEFAULT '[]',
- job_id TEXT, job_source TEXT,
- job_status TEXT CHECK(job_status IN ('queued','running','succeeded','already_installed','failed')),
- job_at INTEGER, job_error TEXT
-);
-`
-
-// schemaV6 adds the one-time tokens that let a browser create the first
-// administrator (setup.go). Only SHA-256 hashes are stored.
-const schemaV6 = `
-CREATE TABLE IF NOT EXISTS setup_tokens (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS setup_tokens_expiry ON setup_tokens(expires_at);
-`
+// migrationLock is the advisory lock key that serializes schema changes
+// between processes, such as the server and admin-create.
+const migrationLock = 0x7665696c706f7374 // "veilpost"
 
 type User struct {
 	ID               string `json:"id"`
@@ -142,25 +142,76 @@ type Service struct {
 	passwordSlots chan struct{}
 }
 
-func Open(directory string) (*Service, error) {
+// Open migrates the database to the schema of this build and reads
+// master.key from directory, creating the key only while the database holds
+// no schema yet. The Service owns db and closes it in Close.
+func Open(ctx context.Context, directory string, db *sql.DB) (*Service, error) {
+	service, err := open(ctx, directory, db)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return service, nil
+}
+
+func open(ctx context.Context, directory string, db *sql.DB) (*Service, error) {
 	absolute, err := filepath.Abs(directory)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(absolute, 0700); err != nil {
+	// A new data directory is created private; an existing one is never
+	// changed, only read (and given master.key while it is empty).
+	if _, err := os.Stat(absolute); errors.Is(err, fs.ErrNotExist) {
+		if err := os.MkdirAll(absolute, 0700); err != nil {
+			return nil, err
+		}
+		if err := os.Chmod(absolute, 0700); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(absolute, 0700); err != nil {
+	version, err := schemaVersion(ctx, db)
+	if err != nil {
 		return nil, err
 	}
-	keyPath := filepath.Join(absolute, "master.key")
+	if version > len(migrations) {
+		return nil, fmt.Errorf("unsupported database: schema version %d is newer than this build", version)
+	}
+	key, err := readKey(absolute, version > 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := migrate(ctx, db); err != nil {
+		return nil, err
+	}
+	return &Service{db: db, key: key, now: time.Now, dummyHash: hashPassword(randomToken(32)), passwordSlots: make(chan struct{}, 4)}, nil
+}
+
+// readKey reads master.key, or creates it for a database without schema in a
+// data directory that holds nothing else. A database that already has a
+// schema keeps its sealed secrets only with the key it was created with, and
+// a directory with other files (such as an old auth.sqlite) may belong to
+// another key, so in both cases a missing key is an error.
+func readKey(directory string, initialized bool) ([]byte, error) {
+	keyPath := filepath.Join(directory, "master.key")
 	key, err := os.ReadFile(keyPath)
-	if errors.Is(err, os.ErrNotExist) {
-		if _, exists := os.Stat(filepath.Join(absolute, "auth.sqlite")); exists == nil {
-			return nil, fmt.Errorf("encryption key missing for existing authentication database")
+	if errors.Is(err, fs.ErrNotExist) {
+		if initialized {
+			return nil, fmt.Errorf("encryption key missing for existing database")
+		}
+		entries, readErr := os.ReadDir(directory)
+		if readErr != nil {
+			return nil, readErr
+		}
+		for _, entry := range entries {
+			// Temporary key files of an interrupted start are this function's own.
+			if !strings.HasPrefix(entry.Name(), ".key-") {
+				return nil, fmt.Errorf("encryption key missing: the data directory holds %s but no master.key; restore the key instead of creating a new one", entry.Name())
+			}
 		}
 		key = randomBytes(32)
-		file, createErr := os.CreateTemp(absolute, ".key-*")
+		file, createErr := os.CreateTemp(directory, ".key-*")
 		if createErr != nil {
 			return nil, createErr
 		}
@@ -172,7 +223,7 @@ func Open(directory string) (*Service, error) {
 		if err = file.Close(); err != nil {
 			return nil, err
 		}
-		if err = os.Link(file.Name(), keyPath); err != nil && !errors.Is(err, os.ErrExist) {
+		if err = os.Link(file.Name(), keyPath); err != nil && !errors.Is(err, fs.ErrExist) {
 			return nil, err
 		}
 		key, err = os.ReadFile(keyPath)
@@ -180,73 +231,77 @@ func Open(directory string) (*Service, error) {
 	if err != nil || len(key) != 32 {
 		return nil, fmt.Errorf("cannot read authentication encryption key")
 	}
-	uri := url.URL{Scheme: "file", Path: filepath.Join(absolute, "auth.sqlite")}
-	// Immediate transactions take the write lock up front, so a concurrent
-	// writer in another process (such as admin-create) makes them wait on the
-	// busy timeout instead of failing with SQLITE_BUSY_SNAPSHOT mid-transaction.
-	db, err := sql.Open("sqlite", uri.String()+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_txlock=immediate")
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	var version int
-	if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version > len(migrations) {
-		db.Close()
-		return nil, fmt.Errorf("unsupported authentication database")
-	}
-	if version < len(migrations) {
-		err = migrate(db)
-	}
-	if err != nil {
-		db.Close()
-		return nil, err
-	}
-	if err = os.Chmod(filepath.Join(absolute, "auth.sqlite"), 0600); err != nil {
-		db.Close()
-		return nil, err
-	}
-	return &Service{db: db, key: key, now: time.Now, dummyHash: hashPassword(randomToken(32)), passwordSlots: make(chan struct{}, 4)}, nil
+	return key, nil
 }
 
-func migrate(db *sql.DB) error {
-	ctx := context.Background()
+// schemaVersion reads the applied schema version; 0 means no schema.
+func schemaVersion(ctx context.Context, db queryer) (int, error) {
+	var exists bool
+	if err := db.QueryRowContext(ctx, "SELECT to_regclass('schema_version') IS NOT NULL").Scan(&exists); err != nil {
+		return 0, err
+	}
+	if !exists {
+		return 0, nil
+	}
+	var version int
+	err := db.QueryRowContext(ctx, "SELECT version FROM schema_version").Scan(&version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err == nil && version < 0 {
+		return 0, fmt.Errorf("unsupported database: invalid schema version %d", version)
+	}
+	return version, err
+}
+
+// migrate applies the missing steps. A session-level advisory lock on a
+// dedicated connection serializes processes that start at the same time;
+// the steps then run in one retried serializable transaction.
+func migrate(ctx context.Context, db *sql.DB) error {
 	connection, err := db.Conn(ctx)
 	if err != nil {
 		return err
 	}
 	defer connection.Close()
-	// Take the writer lock before reading schema state. A deferred read-to-write
-	// upgrade can fail immediately with SQLITE_BUSY under concurrent initializers.
-	if _, err = connection.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if _, err = connection.ExecContext(ctx, "SELECT pg_advisory_lock($1)", int64(migrationLock)); err != nil {
 		return err
 	}
-	defer connection.ExecContext(ctx, "ROLLBACK")
-	var version int
-	if err = connection.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return err
-	}
-	if version > len(migrations) {
-		return fmt.Errorf("unsupported authentication database")
-	}
-	if version == len(migrations) {
-		_, err = connection.ExecContext(ctx, "COMMIT")
-		return err
-	}
-	for ; version < len(migrations); version++ {
-		if _, err = connection.ExecContext(ctx, migrations[version]); err != nil {
-			return err
+	defer connection.ExecContext(context.Background(), "SELECT pg_advisory_unlock($1)", int64(migrationLock))
+	_, err = database.Transact(ctx, db, func(tx *sql.Tx) (struct{}, error) {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_version (
+ id boolean PRIMARY KEY DEFAULT true CHECK(id), version integer NOT NULL CHECK(version >= 0))`); err != nil {
+			return struct{}{}, err
 		}
-	}
-	if _, err = connection.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", len(migrations))); err != nil {
-		return err
-	}
-	_, err = connection.ExecContext(ctx, "COMMIT")
+		version, err := schemaVersion(ctx, tx)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if version > len(migrations) {
+			return struct{}{}, fmt.Errorf("unsupported database: schema version %d is newer than this build", version)
+		}
+		if version == len(migrations) {
+			return struct{}{}, nil
+		}
+		for ; version < len(migrations); version++ {
+			if _, err := tx.ExecContext(ctx, migrations[version]); err != nil {
+				return struct{}{}, err
+			}
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO schema_version(version) VALUES($1)
+ ON CONFLICT(id) DO UPDATE SET version=excluded.version`, len(migrations))
+		return struct{}{}, err
+	})
 	return err
 }
 
-func (s *Service) Close() error                    { return s.db.Close() }
-func (s *Service) Ready(ctx context.Context) error { return s.db.PingContext(ctx) }
+func (s *Service) Close() error { return s.db.Close() }
+
+// Ready reports whether the database answers within two seconds.
+func (s *Service) Ready(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return s.db.PingContext(ctx)
+}
 
 var usernamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$`)
 
@@ -261,18 +316,17 @@ func (s *Service) CreateUser(ctx context.Context, username, password string) err
 		return fmt.Errorf("username must be 3–64 ASCII letters/digits/._-; password must contain at least 12 characters and at most 256 bytes")
 	}
 	hash := hashPassword(password)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, "INSERT INTO users(id,username,password_hash) VALUES(?,?,?)", randomToken(16), username, hash); err != nil {
-		return fmt.Errorf("cannot create account (the username may already exist)")
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM setup_tokens"); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := database.Transact(ctx, s.db, func(tx *sql.Tx) (struct{}, error) {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO users(id,username,password_hash) VALUES($1,$2,$3)", randomToken(16), username, hash); err != nil {
+			if database.UniqueViolation(err) {
+				return struct{}{}, fmt.Errorf("cannot create account (the username may already exist)")
+			}
+			return struct{}{}, err
+		}
+		_, err := tx.ExecContext(ctx, "DELETE FROM setup_tokens")
+		return struct{}{}, err
+	})
+	return err
 }
 
 // ResetPassword is the local administrator recovery path. It replaces the
@@ -281,52 +335,51 @@ func (s *Service) ResetPassword(ctx context.Context, username, password string) 
 	if !validPassword(password) {
 		return fmt.Errorf("password must contain at least 12 characters and at most 256 bytes")
 	}
-	return s.resetAccount(ctx, username, false, "UPDATE users SET password_hash=? WHERE id=?", hashPassword(password))
+	return s.resetAccount(ctx, username, false, "UPDATE users SET password_hash=$1 WHERE id=$2", hashPassword(password))
 }
 
 // ResetTwoFactor removes the verifier and recovery codes of an account whose
 // owner lost both, and revokes every session of the account.
 func (s *Service) ResetTwoFactor(ctx context.Context, username string) error {
-	return s.resetAccount(ctx, username, true, "UPDATE users SET totp_secret=NULL,last_totp_step=-1 WHERE id=? AND totp_secret IS NOT NULL")
+	return s.resetAccount(ctx, username, true, "UPDATE users SET totp_secret=NULL,last_totp_step=-1 WHERE id=$1 AND totp_secret IS NOT NULL")
 }
 
 func (s *Service) resetAccount(ctx context.Context, username string, twoFactor bool, update string, args ...any) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var id string
-	if err = tx.QueryRowContext(ctx, "SELECT id FROM users WHERE username=?", username).Scan(&id); errors.Is(err, sql.ErrNoRows) {
+	if !storable(username) {
 		return fmt.Errorf("account not found")
-	} else if err != nil {
-		return err
 	}
-	result, err := tx.ExecContext(ctx, update, append(args, id)...)
-	if err != nil {
-		return err
-	}
-	if count, _ := result.RowsAffected(); count != 1 {
-		return fmt.Errorf("two-step verification is not enabled for this account")
-	}
-	if twoFactor {
-		if _, err = tx.ExecContext(ctx, "DELETE FROM recovery_codes WHERE user_id=?", id); err != nil {
-			return err
+	_, err := database.Transact(ctx, s.db, func(tx *sql.Tx) (struct{}, error) {
+		var id string
+		if err := tx.QueryRowContext(ctx, "SELECT id FROM users WHERE username=$1", username).Scan(&id); errors.Is(err, sql.ErrNoRows) {
+			return struct{}{}, fmt.Errorf("account not found")
+		} else if err != nil {
+			return struct{}{}, err
 		}
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id=?", id); err != nil {
-		return err
-	}
-	return tx.Commit()
+		result, err := tx.ExecContext(ctx, update, append(append([]any{}, args...), id)...)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if count, _ := result.RowsAffected(); count != 1 {
+			return struct{}{}, fmt.Errorf("two-step verification is not enabled for this account")
+		}
+		if twoFactor {
+			if _, err = tx.ExecContext(ctx, "DELETE FROM recovery_codes WHERE user_id=$1", id); err != nil {
+				return struct{}{}, err
+			}
+		}
+		_, err = tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id=$1", id)
+		return struct{}{}, err
+	})
+	return err
 }
 
 // Prune removes expired sessions, pending setups, rate-limit buckets, setup
 // tokens, node enrollment tokens (used or not) and remembered agent request
 // nonces.
 func (s *Service) Prune(ctx context.Context) error {
-	now := s.now().UnixMilli()
+	now := s.now()
 	for _, table := range []string{"sessions", "setups", "attempts", "setup_tokens", "node_enrollments", "agent_nonces"} {
-		if _, err := s.db.ExecContext(ctx, "DELETE FROM "+table+" WHERE expires_at<=?", now); err != nil {
+		if _, err := s.db.ExecContext(ctx, "DELETE FROM "+table+" WHERE expires_at<=$1", now); err != nil {
 			return err
 		}
 	}
@@ -342,21 +395,22 @@ type account struct {
 type sessionRecord struct {
 	account
 	status  string
-	expires int64
+	expires time.Time
 }
 type queryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
+// readSession reads an unexpired session and its account.
 func (s *Service) readSession(ctx context.Context, db queryer, token string) (sessionRecord, error) {
 	var record sessionRecord
 	if len(token) != 43 {
 		return record, sql.ErrNoRows
 	}
 	err := db.QueryRowContext(ctx, `SELECT u.id,u.username,u.password_hash,u.totp_secret,u.last_totp_step,s.status,s.expires_at
- FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?`, digest(token)).Scan(&record.ID, &record.Username, &record.password, &record.secret, &record.last, &record.status, &record.expires)
+ FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1`, digest(token)).Scan(&record.ID, &record.Username, &record.password, &record.secret, &record.last, &record.status, &record.expires)
 	record.TwoFactorEnabled = len(record.secret) > 0
-	if err == nil && record.expires <= s.now().UnixMilli() {
+	if err == nil && !record.expires.After(s.now()) {
 		return record, sql.ErrNoRows
 	}
 	return record, err
@@ -365,29 +419,38 @@ func (s *Service) readSession(ctx context.Context, db queryer, token string) (se
 func (s *Service) Session(ctx context.Context, token string) (Session, error) {
 	record, err := s.readSession(ctx, s.db, token)
 	if errors.Is(err, sql.ErrNoRows) {
-		var count int
-		if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM users").Scan(&count); err != nil {
+		var exists bool
+		if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM users)").Scan(&exists); err != nil {
 			return Session{}, err
 		}
-		return Session{Status: "anonymous", SetupRequired: count == 0}, nil
+		return Session{Status: "anonymous", SetupRequired: !exists}, nil
 	}
 	if err != nil {
 		return Session{}, err
 	}
 	if record.status == "mfa_required" {
-		return Session{Status: record.status, ExpiresAt: time.UnixMilli(record.expires).UTC().Format(time.RFC3339Nano)}, nil
+		return Session{Status: record.status, ExpiresAt: formatTime(record.expires)}, nil
 	}
 	return Session{Status: record.status, User: &record.User}, nil
 }
 
+// formatTime renders a stored time for the API: UTC, RFC 3339, at most
+// millisecond precision.
+func formatTime(t time.Time) string {
+	return t.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
+}
+
+// limit counts one attempt in a bucket in a single atomic statement: a
+// bucket whose window has passed starts again at one, so concurrent
+// requests never lose a count or share a stale window.
 func (s *Service) limit(ctx context.Context, key string, maximum int, window time.Duration) error {
-	now := s.now().UnixMilli()
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM attempts WHERE expires_at<=?", now); err != nil {
-		return err
-	}
+	now := s.now()
 	var count int
-	err := s.db.QueryRowContext(ctx, `INSERT INTO attempts(bucket,count,expires_at) VALUES(?,1,?)
- ON CONFLICT(bucket) DO UPDATE SET count=attempts.count+1 RETURNING count`, digest(key), now+window.Milliseconds()).Scan(&count)
+	err := s.db.QueryRowContext(ctx, `INSERT INTO attempts(bucket,count,expires_at) VALUES($1,1,$2)
+ ON CONFLICT(bucket) DO UPDATE SET
+ count=CASE WHEN attempts.expires_at<=$3 THEN 1 ELSE attempts.count+1 END,
+ expires_at=CASE WHEN attempts.expires_at<=$3 THEN excluded.expires_at ELSE attempts.expires_at END
+ RETURNING count`, digest(key), now.Add(window), now).Scan(&count)
 	if err != nil {
 		return err
 	}

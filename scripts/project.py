@@ -3,7 +3,7 @@ import os
 import subprocess
 import sys
 
-from tooling import BACKEND, AGENT, agent_make, backend_make, frontend, go_binary, go_environment, run
+from tooling import BACKEND, AGENT, agent_make, backend_make, frontend, go_binary, go_environment, run, test_database
 
 HELP = """Veilpost — root commands
   make install   Install locked frontend and Go dependencies
@@ -14,7 +14,8 @@ HELP = """Veilpost — root commands
   make restart   Restart both services (backend rebuilds on startup)
   make status    Show both process and HTTP readiness states
   make logs      Show the last 60 lines of each service log
-  make test      Script tests, Go/SQLite and agent race tests, real-backend browser tests
+  make test      Script tests, Go and agent race tests, real-backend browser tests, against one
+                 disposable PostgreSQL container (needs Docker)
   make check     Formatting, vet, dependency/reference checks, then all tests
   make build     Build dist/frontend, app/backend/bin/veilpost-api and app/agent/bin/veilpost-agent
   make release VERSION=v0.1.0   Build local release assets and multi-architecture image archives
@@ -46,11 +47,19 @@ def test():
     if not workers.isdecimal() or not 1 <= int(workers) <= 32:
         raise RuntimeError('TEST_WORKERS must be an integer from 1 to 32.')
     run([sys.executable, '-m', 'unittest', 'discover', '-s', 'scripts/tests', '-v'])
-    backend_make('test')
-    agent_make('test')
-    frontend('run', 'build')
-    frontend('run', 'test:dev')
-    frontend('run', 'test:e2e', f'--workers={workers}')
+    # One disposable PostgreSQL serves the Go tests and the browser-test
+    # backend of this run; each test creates and drops its own database.
+    with test_database() as variables:
+        os.environ.update(variables)
+        try:
+            backend_make('test')
+            agent_make('test')
+            frontend('run', 'build')
+            frontend('run', 'test:dev')
+            frontend('run', 'test:e2e', f'--workers={workers}')
+        finally:
+            for name in variables:
+                os.environ.pop(name, None)
 
 
 def check():

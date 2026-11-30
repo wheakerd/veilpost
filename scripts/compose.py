@@ -3,6 +3,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -10,12 +11,41 @@ import time
 import webbrowser
 from datetime import datetime, timezone
 from urllib.request import ProxyHandler, build_opener
-from tooling import ROOT
+from tooling import ROOT, database_hba, private_directory, publish, publish_once
 
 # The console IP chosen on the first start; the port is FRONTEND_PORT or 3000.
 ACCESS_FILE = ROOT / '.runtime/dev-access.env'
 DEFAULT_IP = '127.0.0.1'
 DEFAULT_PORT = 3000
+def compose_project():
+    """The validated Compose project: VPN_COMPOSE_PROJECT or veilpost-dev."""
+    project = os.environ.get('VPN_COMPOSE_PROJECT', 'veilpost-dev')
+    if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,62}', project):
+        raise ValueError('Invalid VPN_COMPOSE_PROJECT')
+    return project
+
+
+def runtime_directory(project=None):
+    """The project's directory for the files compose.yaml mounts (VPN_DEV_RUNTIME)."""
+    return ROOT / '.runtime/compose' / (project or compose_project())
+
+
+def database_files(directory=None):
+    """Write the database files of the project's stack and return their directory.
+
+    The superuser's and the backend role's passwords are written once, as
+    0644 files inside a 0700 directory: the containers read them through
+    their bind mounts whatever their user, and no other host user can reach
+    them. They are never printed, and an existing one is never replaced,
+    because the database volume keeps the passwords it was initialized with.
+    The access rules (pg_hba.conf) are rewritten on every start.
+    """
+    directory = private_directory(directory or runtime_directory())
+    for name in ('database-superuser-password', 'database-password'):
+        publish_once(directory / name, secrets.token_urlsafe(32) + '\n', 0o644)
+    # The development network has no fixed range.
+    publish(directory / 'pg_hba.conf', database_hba('all'), 0o644)
+    return directory
 
 
 def check_ip(value):
@@ -108,12 +138,10 @@ def access(ask=False):
 
 def command(*arguments, capture=False, input=None, address=None):
     (ROOT / '.runtime/go-mod').mkdir(parents=True, exist_ok=True)
-    project = os.environ.get('VPN_COMPOSE_PROJECT', 'veilpost-dev')
-    if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,62}', project):
-        raise ValueError('Invalid VPN_COMPOSE_PROJECT')
+    project = compose_project()
     ip, port = address or access()
     env = dict(os.environ, LOCAL_UID=str(os.getuid()), LOCAL_GID=str(os.getgid()),
-               VPN_ACCESS_IP=ip, VPN_ACCESS_PORT=str(port))
+               VPN_ACCESS_IP=ip, VPN_ACCESS_PORT=str(port), VPN_DEV_RUNTIME=str(runtime_directory(project)))
     env.setdefault('GO_MODULE_CACHE_CONTEXT', str(ROOT / '.runtime/go-mod'))
     result = subprocess.run(['docker', 'compose', '-p', project, '-f', str(ROOT / 'compose.yaml'), *arguments],
                             cwd=ROOT, env=env, text=True, input=input, capture_output=capture, check=True)
@@ -141,6 +169,7 @@ def read_json(url):
 
 def status():
     command('ps')
+    # The database publishes no port; the backend's readiness includes it.
     for service, port in [('frontend', 3000), ('backend', 8080)]:
         address = endpoint(service, port)
         if read_json(address + '/api/ready').get('status') != 'ready':
@@ -222,6 +251,7 @@ def start(action):
     if not ipaddress.ip_address(address[0]).is_loopback:
         print(f'WARNING: the development stack serves plain HTTP on {address[0]}; '
               'passwords and sessions cross the network unencrypted.')
+    database_files()
     args = ['up', '-d', '--build', '--wait', '--wait-timeout', '180']
     if action == 'restart': args.append('--force-recreate')
     command(*args, address=address)

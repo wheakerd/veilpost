@@ -56,6 +56,9 @@ export default defineConfig({
             env: { OPEN_BROWSER: 'false' },
             timeout: 180_000,
             reuseExistingServer: false,
+            // SIGTERM lets e2e-server.py drop its test database and remove a
+            // database container it started; the default is SIGKILL.
+            gracefulShutdown: { signal: 'SIGTERM', timeout: 30_000 },
         },
         {
             command:
@@ -64,6 +67,9 @@ export default defineConfig({
             env: { OPEN_BROWSER: 'false' },
             timeout: 180_000,
             reuseExistingServer: false,
+            // SIGTERM lets e2e-server.py drop its test database and remove a
+            // database container it started; the default is SIGKILL.
+            gracefulShutdown: { signal: 'SIGTERM', timeout: 30_000 },
         },
     ],
 })

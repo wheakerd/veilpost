@@ -1,6 +1,69 @@
 name: veilpost-dev
 
 services:
+  # PostgreSQL holds the console's data. It runs as its own unprivileged user
+  # and is reachable only on the database network, from the backend.
+  database:
+    image: docker.io/library/postgres:18.7-alpine3.24@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+    restart: unless-stopped
+    user: '70:70'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    # The access rules come from a read-only file at every start, never from
+    # the data volume.
+    command: ['postgres', '-c', 'hba_file=/etc/postgresql/pg_hba.conf']
+    environment:
+      POSTGRES_USER: postgres
+      # The superuser's own password; the backend never sees it.
+      POSTGRES_PASSWORD_FILE: /run/secrets/database-superuser-password
+      POSTGRES_INITDB_ARGS: --auth-local=trust --auth-host=scram-sha-256
+    # scripts/compose.py writes these files once, in a directory of this
+    # Compose project (VPN_DEV_RUNTIME); `selinux: z` lets the container read
+    # them on SELinux hosts.
+    volumes:
+      - database-data:/var/lib/postgresql
+      - type: bind
+        source: ${VPN_DEV_RUNTIME:-./.runtime/compose/veilpost-dev}/database-superuser-password
+        target: /run/secrets/database-superuser-password
+        read_only: true
+        bind:
+          selinux: z
+      # The backend role's password: database-init.sh sets it once.
+      - &database-password
+        type: bind
+        source: ${VPN_DEV_RUNTIME:-./.runtime/compose/veilpost-dev}/database-password
+        target: /run/secrets/database-password
+        read_only: true
+        bind:
+          selinux: z
+      - type: bind
+        source: ${VPN_DEV_RUNTIME:-./.runtime/compose/veilpost-dev}/pg_hba.conf
+        target: /etc/postgresql/pg_hba.conf
+        read_only: true
+        bind:
+          selinux: z
+      # Creates the veilpost role and database on the first start only.
+      - type: bind
+        source: ./deploy/database-init.sh
+        target: /docker-entrypoint-initdb.d/10-veilpost.sh
+        read_only: true
+        bind:
+          selinux: z
+    tmpfs:
+      - /tmp
+      - /var/run/postgresql
+    networks: [database]
+    # On the local socket, so the probe needs no login and logs nothing; the
+    # backend still retries until the server also listens on TCP.
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-q', '-h', '/var/run/postgresql', '-U', 'postgres', '-d', 'postgres']
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    stop_grace_period: 30s
+
   backend:
     build:
       context: .
@@ -12,7 +75,10 @@ services:
     environment:
       VPN_ENV: development
       VPN_HTTP_ADDR: 0.0.0.0:8080
+      # Only master.key: the old SQLite file in this volume is not read.
       VPN_DATA_DIR: /data
+      VPN_DATABASE_HOST: database
+      VPN_DATABASE_PASSWORD_FILE: /run/secrets/database-password
       VPN_SHUTDOWN_TIMEOUT: 10s
       # The only address the console answers under: the published frontend
       # (scripts/compose.py sets both from the IP chosen on the first start).
@@ -27,6 +93,11 @@ services:
         host_ip: 127.0.0.1
     volumes:
       - auth-data:/data
+      - *database-password
+    depends_on:
+      database:
+        condition: service_healthy
+    networks: [default, database]
     healthcheck:
       test: ['CMD', '/usr/local/bin/veilpost-api', 'healthcheck']
       interval: 3s
@@ -67,6 +138,16 @@ services:
       retries: 30
       start_period: 15s
 
+networks:
+  default: {}
+  # Backend and database only, without outside access; the host gets no
+  # address on it.
+  database:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.inhibit_ipv4: 'true'
+
 volumes:
   auth-data:
+  database-data:
   frontend-modules:

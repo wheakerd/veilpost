@@ -129,15 +129,15 @@ func (s *Service) loop(ctx context.Context) {
 // Check marks expired certificates and queues every request or renewal
 // that is due.
 func (s *Service) Check(ctx context.Context) error {
-	now := s.now().UnixMilli()
-	result, err := s.db.ExecContext(ctx, "UPDATE certificates SET status='expired',updated_at=? WHERE status='valid' AND not_after<=?", now, now)
+	now := s.now()
+	result, err := s.db.ExecContext(ctx, "UPDATE certificates SET status='expired',updated_at=$1 WHERE status='valid' AND not_after<=$1", now)
 	if err != nil {
 		return err
 	}
 	if count, _ := result.RowsAffected(); count > 0 {
 		s.changed()
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT id FROM certificates WHERE renew_at IS NOT NULL AND renew_at<=? ORDER BY renew_at", now)
+	rows, err := s.db.QueryContext(ctx, "SELECT id FROM certificates WHERE renew_at IS NOT NULL AND renew_at<=$1 ORDER BY renew_at", now)
 	if err != nil {
 		return err
 	}
@@ -222,13 +222,17 @@ func digest(value string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func timestamp(ms int64) string { return time.UnixMilli(ms).UTC().Format(time.RFC3339Nano) }
+// timestamp renders a stored time for the API: UTC, RFC 3339, at most
+// millisecond precision.
+func timestamp(t time.Time) string {
+	return t.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
+}
 
-func optionalTimestamp(value sql.NullInt64) *string {
+func optionalTimestamp(value sql.NullTime) *string {
 	if !value.Valid {
 		return nil
 	}
-	text := timestamp(value.Int64)
+	text := timestamp(value.Time)
 	return &text
 }
 

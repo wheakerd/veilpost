@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
+	"github.com/wheakerd/veilpost/app/backend/internal/database"
 )
 
 // App is a catalog entry with its installation state.
@@ -80,7 +81,11 @@ func New(authentication *auth.Service, catalog *Catalog) *Service {
 	}
 }
 
-func timestamp(ms int64) string { return time.UnixMilli(ms).UTC().Format(time.RFC3339Nano) }
+// timestamp renders a stored time for the API: UTC, RFC 3339, at most
+// millisecond precision.
+func timestamp(t time.Time) string {
+	return t.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
+}
 
 func sealPurpose(appID, key string) string { return "apps:" + appID + ":" + key }
 
@@ -95,8 +100,8 @@ func (s *Service) manifest(id string) (*Manifest, error) {
 type installedRow struct {
 	version   string
 	settings  stored
-	installed int64
-	updated   int64
+	installed time.Time
+	updated   time.Time
 }
 
 type queryer interface {
@@ -106,7 +111,7 @@ type queryer interface {
 func readInstalled(ctx context.Context, db queryer, id string) (*installedRow, error) {
 	var row installedRow
 	var text string
-	err := db.QueryRowContext(ctx, "SELECT version,settings,installed_at,updated_at FROM installed_apps WHERE app_id=?", id).
+	err := db.QueryRowContext(ctx, "SELECT version,settings,installed_at,updated_at FROM installed_apps WHERE app_id=$1", id).
 		Scan(&row.version, &text, &row.installed, &row.updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -189,9 +194,9 @@ func (s *Service) Install(ctx context.Context, session, id string) (App, error) 
 	if err != nil {
 		return App{}, err
 	}
-	now := s.now().UnixMilli()
+	now := s.now()
 	result, err := s.db.ExecContext(ctx, `INSERT INTO installed_apps(app_id,version,settings,installed_at,updated_at)
- VALUES(?,?,?,?,?) ON CONFLICT(app_id) DO NOTHING`, manifest.ID, manifest.Version, settings, now, now)
+ VALUES($1,$2,$3,$4,$5) ON CONFLICT(app_id) DO NOTHING`, manifest.ID, manifest.Version, settings, now, now)
 	if err != nil {
 		return App{}, err
 	}
@@ -218,29 +223,25 @@ func (s *Service) Uninstall(ctx context.Context, session, id, password string) e
 	if _, err := s.auth.ConfirmPassword(ctx, session, password); err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	row, err := readInstalled(ctx, tx, manifest.ID)
-	if err != nil {
-		return err
-	}
-	if row == nil {
-		return auth.Failure("APP_NOT_INSTALLED", 404)
-	}
-	deployed, err := s.deployed(ctx, tx, manifest.ID)
-	if err != nil {
-		return err
-	}
-	if deployed {
-		return auth.Failure("APP_DEPLOYED", 409)
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM installed_apps WHERE app_id=?", manifest.ID); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = database.Transact(ctx, s.db, func(tx *sql.Tx) (struct{}, error) {
+		row, err := readInstalled(ctx, tx, manifest.ID)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if row == nil {
+			return struct{}{}, auth.Failure("APP_NOT_INSTALLED", 404)
+		}
+		deployed, err := s.deployed(ctx, tx, manifest.ID)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if deployed {
+			return struct{}{}, auth.Failure("APP_DEPLOYED", 409)
+		}
+		_, err = tx.ExecContext(ctx, "DELETE FROM installed_apps WHERE app_id=$1", manifest.ID)
+		return struct{}{}, err
+	})
+	return err
 }
 
 func (s *Service) settingsView(manifest *Manifest, row *installedRow) Settings {
@@ -285,33 +286,32 @@ func (s *Service) UpdateSettings(ctx context.Context, session, id string, update
 	if err != nil {
 		return Settings{}, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Settings{}, err
-	}
-	defer tx.Rollback()
-	row, err := readInstalled(ctx, tx, manifest.ID)
-	if err != nil {
-		return Settings{}, err
-	}
-	if row == nil {
-		return Settings{}, auth.Failure("APP_NOT_INSTALLED", 404)
-	}
-	next, err := manifest.apply(row.settings, update, func(key, value string) ([]byte, error) {
-		return s.auth.Seal(sealPurpose(manifest.ID, key), []byte(value))
+	// Sealing is local encryption, so the transaction may run again.
+	row, err := database.Transact(ctx, s.db, func(tx *sql.Tx) (*installedRow, error) {
+		row, err := readInstalled(ctx, tx, manifest.ID)
+		if err != nil {
+			return nil, err
+		}
+		if row == nil {
+			return nil, auth.Failure("APP_NOT_INSTALLED", 404)
+		}
+		next, err := manifest.apply(row.settings, update, func(key, value string) ([]byte, error) {
+			return s.auth.Seal(sealPurpose(manifest.ID, key), []byte(value))
+		})
+		if err != nil {
+			return nil, err
+		}
+		text, err := next.encode()
+		if err != nil {
+			return nil, err
+		}
+		row.settings, row.updated = next, s.now()
+		if _, err = tx.ExecContext(ctx, "UPDATE installed_apps SET settings=$1,updated_at=$2 WHERE app_id=$3", text, row.updated, manifest.ID); err != nil {
+			return nil, err
+		}
+		return row, nil
 	})
 	if err != nil {
-		return Settings{}, err
-	}
-	text, err := next.encode()
-	if err != nil {
-		return Settings{}, err
-	}
-	row.settings, row.updated = next, s.now().UnixMilli()
-	if _, err = tx.ExecContext(ctx, "UPDATE installed_apps SET settings=?,updated_at=? WHERE app_id=?", text, row.updated, manifest.ID); err != nil {
-		return Settings{}, err
-	}
-	if err = tx.Commit(); err != nil {
 		return Settings{}, err
 	}
 	return s.settingsView(manifest, row), nil

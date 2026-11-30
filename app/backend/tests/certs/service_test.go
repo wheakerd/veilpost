@@ -21,6 +21,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/go-acme/lego/v4/challenge"
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
+	"github.com/wheakerd/veilpost/app/backend/tests/internal/testdb"
 )
 
 const testPassword = "correct-password-for-certificate-tests"
@@ -68,7 +69,7 @@ func (b *syncBuffer) String() string {
 func newFixture(t *testing.T) fixture {
 	t.Helper()
 	dir := t.TempDir()
-	service, err := auth.Open(dir)
+	service, err := testdb.Auth(t, testdb.Create(t), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,6 +129,37 @@ func (f fixture) assertNoSecrets(t *testing.T, texts ...string) {
 		texts = append(texts, string(data))
 	}
 	texts = append(texts, f.logs.String())
+	// Every row of every table of the test database, as text.
+	tables, err := f.auth.Database().Query("SELECT quote_ident(tablename) FROM pg_tables WHERE schemaname='public'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for tables.Next() {
+		var name string
+		if err := tables.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, name)
+	}
+	tables.Close()
+	if len(names) == 0 {
+		t.Fatal("no tables to check")
+	}
+	for _, name := range names {
+		rows, err := f.auth.Database().Query("SELECT t::text FROM " + name + " t")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var row string
+			if err := rows.Scan(&row); err != nil {
+				t.Fatal(err)
+			}
+			texts = append(texts, row)
+		}
+		rows.Close()
+	}
 	for _, text := range texts {
 		for _, secret := range []string{cloudflareToken, alidnsSecret, route53Secret} {
 			if strings.Contains(text, secret) {
@@ -261,13 +293,13 @@ func TestCredentialsAreSealedAndNeverReturned(t *testing.T) {
 	// The sealed value is bound to its row: moving it to another row fails.
 	var sealed []byte
 	db := f.auth.Database()
-	if err := db.QueryRow("SELECT secrets FROM dns_credentials WHERE id=?", cloudflare.ID).Scan(&sealed); err != nil {
+	if err := db.QueryRow("SELECT secrets FROM dns_credentials WHERE id=$1", cloudflare.ID).Scan(&sealed); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.auth.Unseal(certs.CredentialPurpose(route53.ID), sealed); err == nil {
 		t.Fatal("sealed secrets opened for another credential")
 	}
-	if _, err := db.Exec("UPDATE dns_credentials SET secrets=? WHERE id=?", sealed, route53.ID); err != nil {
+	if _, err := db.Exec("UPDATE dns_credentials SET secrets=$1 WHERE id=$2", sealed, route53.ID); err != nil {
 		t.Fatal(err)
 	}
 	moved, err := f.certs.Credential(ctx, route53.ID)
@@ -353,7 +385,7 @@ func TestCredentialOptionalNote(t *testing.T) {
 				t.Fatalf("reloaded note: %q, %v", reloaded.Name, err)
 			}
 			var stored string
-			if err := f.auth.Database().QueryRow("SELECT name FROM dns_credentials WHERE id=?", existing.ID).Scan(&stored); err != nil || stored != want {
+			if err := f.auth.Database().QueryRow("SELECT name FROM dns_credentials WHERE id=$1", existing.ID).Scan(&stored); err != nil || stored != want {
 				t.Fatalf("stored note: %q, %v", stored, err)
 			}
 		})
@@ -428,7 +460,7 @@ func TestCredentialUpdateKeepsOmittedValues(t *testing.T) {
 		t.Fatalf("update: %+v", updated)
 	}
 	var sealed []byte
-	if err := f.auth.Database().QueryRow("SELECT secrets FROM dns_credentials WHERE id=?", created.ID).Scan(&sealed); err != nil {
+	if err := f.auth.Database().QueryRow("SELECT secrets FROM dns_credentials WHERE id=$1", created.ID).Scan(&sealed); err != nil {
 		t.Fatal(err)
 	}
 	secrets, err := f.certs.OpenSecrets(created.ID, sealed)
@@ -639,14 +671,14 @@ func TestCheckMarksExpiredAndFailureState(t *testing.T) {
 	}
 	// A renewal failure keeps the certificate and backs off.
 	now := f.certs.Now()
-	db.Exec("UPDATE certificates SET status='valid',certificate_pem='x',not_before=?,not_after=?,failures=2 WHERE id=?",
-		now.Add(-80*24*time.Hour).UnixMilli(), now.Add(time.Hour).UnixMilli(), certificate.ID)
+	db.Exec("UPDATE certificates SET status='valid',certificate_pem='x',not_before=$1,not_after=$2,failures=2 WHERE id=$3",
+		now.Add(-80*24*time.Hour), now.Add(time.Hour), certificate.ID)
 	notAfter := now.Add(time.Hour)
 	f.certs.RecordFailure(ctx, certificate.ID, certs.JobState{Issued: true, Failures: 2, NotAfter: &notAfter},
 		certs.ErrACMERateLimited, "rateLimited: too many")
 	renewing, _ := f.certs.Certificate(ctx, certificate.ID)
 	if renewing.Status != "valid" || renewing.LastError == nil || *renewing.LastError.Detail != "rateLimited: too many" ||
-		renewing.RenewAt == nil || *renewing.RenewAt != certs.Timestamp(now.Add(4*time.Hour).UnixMilli()) {
+		renewing.RenewAt == nil || *renewing.RenewAt != certs.Timestamp(now.Add(4*time.Hour)) {
 		t.Fatalf("renewal failure: %+v", renewing)
 	}
 	f.advance(2 * time.Hour)
@@ -738,7 +770,7 @@ func TestHTTPBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.auth.Database().Exec("UPDATE certificates SET status='valid',certificate_pem=?,private_key=x'00' WHERE id=?", "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n", issued.ID)
+	f.auth.Database().Exec("UPDATE certificates SET status='valid',certificate_pem=$1,private_key='\\x00'::bytea WHERE id=$2", "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n", issued.ID)
 	chain := call("GET", "/api/certificates/"+issued.ID+"/chain", "", true, false)
 	expect(chain, 200, "")
 	if chain.Header().Get("Content-Type") != "application/pem-certificate-chain" ||

@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-acme/lego/v4/certcrypto"
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
+	"github.com/wheakerd/veilpost/app/backend/internal/database"
 )
 
 // Certificate is the API view of a certificate request. The private key is
@@ -62,8 +63,8 @@ func (s *Service) scanCertificate(row scanner) (Certificate, error) {
 	var c Certificate
 	var domains string
 	var issuer, lastError, lastDetail sql.NullString
-	var notBefore, notAfter, renew, errorAt sql.NullInt64
-	var created, updated int64
+	var notBefore, notAfter, renew, errorAt sql.NullTime
+	var created, updated time.Time
 	if err := row.Scan(&c.ID, &domains, &c.DirectoryURL, &c.Email, &c.CredentialID, &c.CredentialName, &c.CredentialProvider, &c.Status, &issuer,
 		&notBefore, &notAfter, &renew, &lastError, &lastDetail, &errorAt, &created, &updated); err != nil {
 		return Certificate{}, err
@@ -78,7 +79,7 @@ func (s *Service) scanCertificate(row scanner) (Certificate, error) {
 	}
 	c.NotBefore, c.NotAfter, c.RenewAt = optionalTimestamp(notBefore), optionalTimestamp(notAfter), optionalTimestamp(renew)
 	if lastError.Valid {
-		problem := &IssueProblem{Code: lastError.String, At: timestamp(errorAt.Int64)}
+		problem := &IssueProblem{Code: lastError.String, At: timestamp(errorAt.Time)}
 		if lastDetail.Valid {
 			problem.Detail = &lastDetail.String
 		}
@@ -110,7 +111,7 @@ func (s *Service) Certificates(ctx context.Context, session string) ([]Certifica
 }
 
 func (s *Service) certificate(ctx context.Context, id string) (Certificate, error) {
-	certificate, err := s.scanCertificate(s.db.QueryRowContext(ctx, "SELECT "+certificateColumns+" WHERE c.id=?", id))
+	certificate, err := s.scanCertificate(s.db.QueryRowContext(ctx, "SELECT "+certificateColumns+" WHERE c.id=$1", id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Certificate{}, auth.Failure("CERTIFICATE_NOT_FOUND", 404)
 	}
@@ -161,51 +162,51 @@ func (s *Service) Request(ctx context.Context, session string, input RequestInpu
 		return Certificate{}, err
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	id, err := database.Transact(ctx, s.db, func(tx *sql.Tx) (string, error) {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM dns_credentials WHERE id=$1)", input.CredentialID).Scan(&exists); err != nil {
+			return "", err
+		}
+		if !exists {
+			return "", auth.Failure("CREDENTIAL_NOT_FOUND", 404)
+		}
+		account := accountID
+		var existing string
+		var registered sql.NullString
+		err := tx.QueryRowContext(ctx, "SELECT id,account_url FROM acme_accounts WHERE directory_url=$1 AND email=$2", directory, email).Scan(&existing, &registered)
+		now := s.now()
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if _, err = tx.ExecContext(ctx, "INSERT INTO acme_accounts(id,directory_url,email,private_key,created_at) VALUES($1,$2,$3,$4,$5)",
+				account, directory, email, sealedKey, now); err != nil {
+				return "", err
+			}
+		case err != nil:
+			return "", err
+		default:
+			account = existing
+		}
+		// EAB is needed only until the account is registered; a registered
+		// account ignores it.
+		if eab != nil && !(registered.Valid && registered.String != "") {
+			plain, _ := json.Marshal(eab)
+			sealedEAB, err := s.auth.Seal(accountEABPurpose(account), plain)
+			if err != nil {
+				return "", err
+			}
+			if _, err = tx.ExecContext(ctx, "UPDATE acme_accounts SET eab=$1 WHERE id=$2", sealedEAB, account); err != nil {
+				return "", err
+			}
+		}
+		id := randomID()
+		_, err = tx.ExecContext(ctx, `INSERT INTO certificates(id,domains,ca_directory,acme_account_id,dns_credential_id,status,renew_at,created_at,updated_at)
+ VALUES($1,$2,$3,$4,$5,'pending',$6,$6,$6)`, id, string(encodedDomains), directory, account, input.CredentialID, now)
+		if database.ForeignKeyViolation(err) {
+			return "", auth.Failure("CREDENTIAL_NOT_FOUND", 404)
+		}
+		return id, err
+	})
 	if err != nil {
-		return Certificate{}, err
-	}
-	defer tx.Rollback()
-	var exists int
-	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM dns_credentials WHERE id=?", input.CredentialID).Scan(&exists); err != nil {
-		return Certificate{}, err
-	}
-	if exists == 0 {
-		return Certificate{}, auth.Failure("CREDENTIAL_NOT_FOUND", 404)
-	}
-	var existing string
-	var registered sql.NullString
-	err = tx.QueryRowContext(ctx, "SELECT id,account_url FROM acme_accounts WHERE directory_url=? AND email=?", directory, email).Scan(&existing, &registered)
-	now := s.now().UnixMilli()
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		if _, err = tx.ExecContext(ctx, "INSERT INTO acme_accounts(id,directory_url,email,private_key,created_at) VALUES(?,?,?,?,?)",
-			accountID, directory, email, sealedKey, now); err != nil {
-			return Certificate{}, err
-		}
-	case err != nil:
-		return Certificate{}, err
-	default:
-		accountID = existing
-	}
-	// EAB is needed only until the account is registered; a registered
-	// account ignores it.
-	if eab != nil && !(registered.Valid && registered.String != "") {
-		plain, _ := json.Marshal(eab)
-		sealedEAB, err := s.auth.Seal(accountEABPurpose(accountID), plain)
-		if err != nil {
-			return Certificate{}, err
-		}
-		if _, err = tx.ExecContext(ctx, "UPDATE acme_accounts SET eab=? WHERE id=?", sealedEAB, accountID); err != nil {
-			return Certificate{}, err
-		}
-	}
-	id := randomID()
-	if _, err = tx.ExecContext(ctx, `INSERT INTO certificates(id,domains,ca_directory,acme_account_id,dns_credential_id,status,renew_at,created_at,updated_at)
- VALUES(?,?,?,?,?,'pending',?,?,?)`, id, string(encodedDomains), directory, accountID, input.CredentialID, now, now, now); err != nil {
-		return Certificate{}, err
-	}
-	if err = tx.Commit(); err != nil {
 		return Certificate{}, err
 	}
 	s.enqueue(id)
@@ -225,12 +226,12 @@ func (s *Service) Reissue(ctx context.Context, session, id string) (Certificate,
 		if err := s.limit(ctx, "issue", session, 20, 10*time.Minute); err != nil {
 			return Certificate{}, err
 		}
-		now := s.now().UnixMilli()
-		result, err := s.db.ExecContext(ctx, `UPDATE certificates SET renew_at=?,updated_at=?,
+		now := s.now()
+		result, err := s.db.ExecContext(ctx, `UPDATE certificates SET renew_at=$1,updated_at=$1,
  status=CASE WHEN certificate_pem IS NULL THEN 'pending' ELSE status END,
  last_error=CASE WHEN certificate_pem IS NULL THEN NULL ELSE last_error END,
  last_error_detail=CASE WHEN certificate_pem IS NULL THEN NULL ELSE last_error_detail END,
- last_error_at=CASE WHEN certificate_pem IS NULL THEN NULL ELSE last_error_at END WHERE id=?`, now, now, id)
+ last_error_at=CASE WHEN certificate_pem IS NULL THEN NULL ELSE last_error_at END WHERE id=$2`, now, id)
 		if err != nil {
 			return Certificate{}, err
 		}
@@ -253,22 +254,23 @@ func (s *Service) DeleteCertificate(ctx context.Context, session, id string) err
 	if !idPattern.MatchString(id) {
 		return auth.Failure("CERTIFICATE_NOT_FOUND", 404)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Serializable isolation keeps two concurrent deletes from each relying
+	// on the other certificate: one of them fails, is retried, and then
+	// sees that the remaining certificate is the one in use.
+	_, err := database.Transact(ctx, s.db, func(tx *sql.Tx) (struct{}, error) {
+		if err := s.inUse(ctx, tx, id); err != nil {
+			return struct{}{}, err
+		}
+		result, err := tx.ExecContext(ctx, "DELETE FROM certificates WHERE id=$1", id)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if count, _ := result.RowsAffected(); count != 1 {
+			return struct{}{}, auth.Failure("CERTIFICATE_NOT_FOUND", 404)
+		}
+		return struct{}{}, nil
+	})
 	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := s.inUse(ctx, tx, id); err != nil {
-		return err
-	}
-	result, err := tx.ExecContext(ctx, "DELETE FROM certificates WHERE id=?", id)
-	if err != nil {
-		return err
-	}
-	if count, _ := result.RowsAffected(); count != 1 {
-		return auth.Failure("CERTIFICATE_NOT_FOUND", 404)
-	}
-	if err := tx.Commit(); err != nil {
 		return err
 	}
 	s.cancelJob(id)
@@ -287,7 +289,7 @@ func (s *Service) Chain(ctx context.Context, session, id string) (string, string
 	}
 	var domains string
 	var pem sql.NullString
-	err := s.db.QueryRowContext(ctx, "SELECT domains,certificate_pem FROM certificates WHERE id=?", id).Scan(&domains, &pem)
+	err := s.db.QueryRowContext(ctx, "SELECT domains,certificate_pem FROM certificates WHERE id=$1", id).Scan(&domains, &pem)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", auth.Failure("CERTIFICATE_NOT_FOUND", 404)
 	}
