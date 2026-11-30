@@ -106,12 +106,17 @@ VPN_ENV=development VPN_DATA_DIR=../../.runtime/backend-data make run
 | `VPN_HTTP_ADDR`        | `127.0.0.1:8080` | 监听地址，端口 0 由系统分配                                 |
 | `VPN_ACCESS_IP`        | 空               | 控制台 IP；与 `VPN_ACCESS_PORT` 一起决定 API 唯一响应的地址 |
 | `VPN_ACCESS_PORT`      | 空               | 控制台端口，设置 `VPN_ACCESS_IP` 时必填                     |
+| `VPN_ACCESS_DOMAIN`    | 空               | 绑定的域名；取代 IP，成为 API 唯一响应的地址                |
 | `VPN_PROXY_ADMIN`      | 空               | 受管 Caddy 代理的管理 API，`http://host:port`               |
 | `VPN_TRUSTED_PROXIES`  | 空               | 逗号分隔的反向代理 IP 或 CIDR，用于识别客户端               |
 | `VPN_LOG_LEVEL`        | `info`           | slog 级别                                                   |
 | `VPN_SHUTDOWN_TIMEOUT` | `10s`            | 优雅关闭期限                                                |
 
 已停用的 `VPN_PUBLIC_ORIGIN` 一经设置，服务即拒绝启动；请改用 `VPN_ACCESS_IP` 与 `VPN_ACCESS_PORT`。在回环地址上或 `VPN_ENV=development` 时，接受的 Origin 为 `http://IP:PORT`，否则为 `https://IP:PORT`（省略协议的默认端口）。`Host` 不是该地址的请求返回 `421 MISDIRECTED_REQUEST`，`/api/health` 和 `/api/ready` 除外。生产模式只接受来自回环地址 Origin 的明文 HTTP 写请求。
+
+设置 `VPN_ACCESS_DOMAIN`（一个小写 DNS 名称，Unicode 转为 Punycode，即 `veilpost-api access check-domain` 打印的形式）后，接受的 `Host` 只有该域名，接受的 Origin 只有 `https://DOMAIN`；通过 IP 的请求返回 `421`。它要求 `VPN_ENV=production`、`VPN_ACCESS_IP` 和 `VPN_ACCESS_PORT=443`，否则后端拒绝启动。生产栈通过 `veilpost bind-domain` 设置它。[域名绑定](../../docs/install.zh-CN.md#域名绑定)
+
+`veilpost-api access check-domain [--json] DOMAIN` 报告是否有代理会使用的证书覆盖该域名：状态为 `valid`、已保存的证书链和与之匹配的私钥、处于有效期内、且叶证书覆盖该名称的证书申请（通配符覆盖一级标签）。有多张时，最晚到期的胜出，其次是最近更新的，再次是 ID 最小的。有证书覆盖时退出码为 0，否则为 1；`--json` 输出带规范域名的 `{"domain","covered"}`，有证书覆盖该域名时还包含 `certificateId` 和 `notAfter`。绑定域名期间，删除为其提供服务的证书会返回 `409 CERTIFICATE_IN_USE`，除非另有有效证书覆盖该域名；已过期和签发失败的证书始终可以删除。
 
 原生开发启动器使用 `--listen-file /绝对路径/listen.json` 获取真实 IP、端口及 PID；Compose 使用服务名与固定内部端口，宿主机映射端口仍动态分配。
 
@@ -121,6 +126,7 @@ VPN_ENV=development VPN_DATA_DIR=../../.runtime/backend-data make run
 
 - 在容器端口 8443 上只为访问 IP 提供控制台，对其他主机名返回 `421`；后端会再次检查 `Host` 和 `Origin`；
 - 回环 IP 使用明文 HTTP；其他 IP 使用 HTTPS，证书由 Caddy 内部 CA 为该 IP 签发，根证书留在代理的数据卷中，不会安装到任何信任库；
+- 绑定域名时，只为该域名提供 HTTPS（HTTP/1.1 与 HTTP/2），使用证书模块的证书，发送 `Strict-Transport-Security: max-age=31536000`，且只接受该域名 SNI 的 TLS 连接，因此通过 IP 的连接会在握手时失败。每次比较前都会读取证书链和私钥，因此续期、删除或过期会在 10 秒内生效（续期或删除后立即生效）；私钥只经管理 API 到达 Caddy 并保存在其内存中。数据库无法读取时，已加载的证书只保留到其过期为止。没有有效证书时代理拒绝所有 TLS 连接，后端对此记录一次。管理 API 的重定向从不跟随；
 - 把 `/api/*` 连同浏览器的 `Host` 代理到 `backend:8080`，并从镜像提供前端：带 History fallback、`/static/` 文件不可变缓存和安全响应头（`Content-Security-Policy`、`X-Frame-Options: DENY`、`X-Content-Type-Options`、`Referrer-Policy: no-referrer`、跨源与权限策略；不发送 `Server` 头）；
 - 让管理 API 只监听内部地址并检查 Host 与 Origin，并关闭配置持久化，不向代理的数据卷写入配置。
 
@@ -143,7 +149,7 @@ make build
 v2→v3、安装 / 卸载 /
 配置接口与权限、配置校验、敏感项加密且不回显，以及日志边界；证书部分覆盖凭据加密与不回显、密文与记录绑定、密码确认、删除限制、域名 /
 ACME 目录 / 邮箱 / EAB 校验、退避与续期时间，并用进程内的 Let's Encrypt Pebble 测试 CA 与进程内 DNS
-服务器完成真实的签发、续期（新私钥、复用账户）、EAB 注册、错误分类和后台任务取消，不访问公网，不调用真实服务商。代理测试检查为回环地址和网络地址生成的 Caddy 配置，并对进程内模拟的管理 API 进行同步（启动时加载、重启后的配置偏离、重试与错误报告）。测试数据库使用临时目录，不接触开发数据卷。
+服务器完成真实的签发、续期（新私钥、复用账户）、EAB 注册、错误分类和后台任务取消，不访问公网，不调用真实服务商。证书测试还覆盖为绑定域名选择证书以及拒绝删除该证书。代理测试检查为回环地址、网络地址和绑定域名生成的 Caddy 配置（只接受该域名 SNI 的 TLS、HSTS、无有效证书时不加载证书），并对进程内模拟的管理 API 进行同步（启动时加载、重启后的配置偏离、证书变化、重试与错误报告）。`tests/stack/seedcert` 不是测试：`scripts/production-smoke.py` 构建它，用于在一次性栈中保存由临时 CA 签发的证书；任何构建、镜像或发布都不包含它。测试数据库使用临时目录，不接触开发数据卷。
 
 ACME 客户端为 `github.com/go-acme/lego/v4`，只导入 Cloudflare、阿里云 DNS、腾讯云 DNSPod 与 AWS Route 53 四个 DNS
 子包；Pebble（`github.com/letsencrypt/pebble/v2`）只用于测试，不进入构建产物。Go 模块路径为

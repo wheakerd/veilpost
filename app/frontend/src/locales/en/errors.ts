@@ -73,4 +73,6 @@ export default {
         'The certificate no longer exists. Refresh the list and try again.',
     CERTIFICATE_NOT_ISSUED:
         'The certificate has not been issued yet, so it can’t be downloaded.',
+    CERTIFICATE_IN_USE:
+        'The console’s bound domain uses this certificate, and no other valid certificate covers it. Issue a replacement, or unbind the domain on the host first.',
 } satisfies ErrorMessages

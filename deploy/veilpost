@@ -139,8 +139,52 @@ check_port() {
     printf '%s\n' "$1"
 }
 
-# console_url IP PORT: the browser address; plain HTTP only on loopback.
+# valid_domain NAME: one lower-case DNS name of at least two labels, as
+# `veilpost-api access check-domain` prints it (no wildcard, no trailing dot,
+# no numeric last label).
+valid_domain() {
+    case "$1" in '' | *[!a-z0-9.-]* | .* | *. | *..* | -* | *-.* | *.-*) return 1 ;; esac
+    [ "${#1}" -le 253 ] || return 1
+    case "$1" in *.*) ;; *) return 1 ;; esac
+    case "${1##*.}" in *[!0-9]*) ;; *) return 1 ;; esac
+    saved_ifs=$IFS
+    IFS=.
+    # shellcheck disable=SC2086
+    set -- $1
+    IFS=$saved_ifs
+    for label in "$@"; do
+        [ "${#label}" -le 63 ] || return 1
+        case "$label" in *-) return 1 ;; esac
+    done
+}
+
+# resolve_ipv4 NAME: the IPv4 addresses NAME resolves to on this host.
+# Returns 2 when this host has no getent to ask.
+resolve_ipv4() {
+    command -v getent >/dev/null 2>&1 || return 2
+    getent ahostsv4 "$1" 2>/dev/null | awk '{ print $1 }' | sort -u
+}
+
+# warn_dns NAME IP: warn when NAME does not resolve to IP, which is normal
+# only behind NAT or a CDN.
+warn_dns() {
+    if ! addresses=$(resolve_ipv4 "$1"); then
+        printf 'WARNING: getent is missing, so the DNS record of %s was not checked; it must point to %s.\n' "$1" "$2" >&2
+    elif [ -z "$addresses" ]; then
+        printf 'WARNING: %s does not resolve on this host. Browsers reach the console only once its DNS record points to %s.\n' "$1" "$2" >&2
+    elif ! printf '%s\n' "$addresses" | grep -qxF "$2"; then
+        printf 'WARNING: %s resolves to %s, not to the access IP %s. Ignore this only if that address forwards port 443 to %s.\n' \
+            "$1" "$(printf '%s\n' "$addresses" | tr '\n' ' ' | sed 's/ $//')" "$2" "$2" >&2
+    fi
+}
+
+# console_url IP PORT [DOMAIN]: the browser address; plain HTTP only on
+# loopback without a domain.
 console_url() {
+    if [ -n "${3:-}" ]; then
+        printf 'https://%s\n' "$3"
+        return
+    fi
     if is_loopback "$1"; then scheme=http default=80; else scheme=https default=443; fi
     if [ "$2" = "$default" ]; then
         printf '%s://%s\n' "$scheme" "$1"
@@ -155,22 +199,44 @@ env_get() {
     sed -n "s/^$1=//p" "$env_file" | tail -n 1
 }
 
-# env_set KEY VALUE: replace one setting, keeping the file private.
+# without_key KEY FILE: FILE without the lines of KEY. grep exits 1 when no
+# line remains, which is fine; any other failure (an unreadable file, a full
+# disk) is an error.
+without_key() {
+    if grep -v "^$1=" "$2"; then return 0; else [ "$?" -eq 1 ]; fi
+}
+
+# env_update KEY VALUE [KEY VALUE...]: replace several settings in one
+# atomic rewrite, keeping the file private; an empty VALUE removes the
+# setting. On any failure the temporary files go and .env stays as it was.
+env_update() {
+    temporary=$(mktemp "$dir/.env.XXXXXX") || fail "Cannot write to $dir; $env_file was left unchanged."
+    source_file=$env_file
+    while [ "$#" -ge 2 ]; do
+        if ! { without_key "$1" "$source_file" && if [ -n "$2" ]; then printf '%s=%s\n' "$1" "$2"; fi; } >"$temporary.next" ||
+            ! mv -f "$temporary.next" "$temporary"; then
+            rm -f "$temporary" "$temporary.next"
+            fail "Cannot update $env_file; it was left unchanged."
+        fi
+        source_file=$temporary
+        shift 2
+    done
+    if ! chmod 600 "$temporary" || ! mv -f "$temporary" "$env_file"; then
+        rm -f "$temporary"
+        fail "Cannot update $env_file; it was left unchanged."
+    fi
+}
+
+# env_set KEY VALUE: replace one setting.
 env_set() {
-    temporary=$(mktemp "$dir/.env.XXXXXX")
-    {
-        grep -v "^$1=" "$env_file" || :
-        printf '%s=%s\n' "$1" "$2"
-    } >"$temporary"
-    chmod 600 "$temporary"
-    mv -f "$temporary" "$env_file"
+    env_update "$1" "$2"
 }
 
 # write_env PROJECT IP PORT: the first settings of a new installation.
 write_env() {
     temporary=$(mktemp "$dir/.env.XXXXXX")
     printf '%s\n' \
-        '# Veilpost settings; change them with `veilpost set-ip` and `veilpost set-port`.' \
+        '# Veilpost settings; change them with `veilpost set-ip`, `set-port`, `bind-domain` and `unbind-domain`.' \
         "COMPOSE_PROJECT_NAME=$1" \
         "VPN_ACCESS_IP=$2" \
         "VPN_ACCESS_PORT=$3" >"$temporary"
@@ -199,7 +265,19 @@ load_settings() {
     access_port=$(env_get VPN_ACCESS_PORT)
     valid_ipv4 "$access_ip" || fail "Invalid VPN_ACCESS_IP in $env_file."
     valid_port "$access_port" || fail "Invalid VPN_ACCESS_PORT in $env_file."
-    console=$(console_url "$access_ip" "$access_port")
+    access_domain=$(env_get VPN_ACCESS_DOMAIN)
+    if [ -n "$access_domain" ]; then
+        # unbind-domain must still be able to remove a broken value.
+        valid_domain "$access_domain" || [ "${recovering:-}" = true ] ||
+            fail "Invalid VPN_ACCESS_DOMAIN in $env_file; \`veilpost unbind-domain\` restores IP access."
+    fi
+    console=$(console_url "$access_ip" "$access_port" "$access_domain")
+}
+
+# uses_internal_ca: whether the console's certificate comes from Caddy's
+# internal CA (a non-loopback IP without a domain).
+uses_internal_ca() {
+    [ -z "$access_domain" ] && ! is_loopback "$access_ip"
 }
 
 compose() {
@@ -228,9 +306,13 @@ fetch_ca() {
 }
 
 # console_get PATH: GET a console path through the proxy, as a browser would.
+# A bound domain is reached on the access IP whatever DNS answers, and its
+# certificate is checked against the system's trusted roots.
 console_get() {
     set -- "$1" --noproxy '*' --silent --show-error --fail --max-time 5
-    if ! is_loopback "$access_ip"; then
+    if [ -n "$access_domain" ]; then
+        set -- "$@" --resolve "$access_domain:443:$access_ip"
+    elif uses_internal_ca; then
         [ -f "$(ca_file)" ] || fetch_ca || return 1
         set -- "$@" --cacert "$(ca_file)"
     fi
@@ -249,9 +331,12 @@ wait_console() {
         *'"ready"'*) return 0 ;;
         esac
         # A new CA replaces an old copy, for example after reinstalling.
-        is_loopback "$access_ip" || fetch_ca || :
+        if uses_internal_ca; then fetch_ca || :; fi
         sleep 2
     done
+    if [ -n "$access_domain" ]; then
+        fail "The console did not answer at $console; check \`veilpost logs backend\` for the certificate, or run \`veilpost unbind-domain\` to restore IP access."
+    fi
     fail "The console did not answer at $console; check \`veilpost status\` and \`veilpost logs\`."
 }
 
@@ -327,7 +412,7 @@ wait_for_setup() {
     trap - INT TERM
     printf '\nThe administrator was created, and setup links are no longer valid.\nNext steps:\n'
     printf '  1. Sign in at %s/login.\n  2. Turn on two-step verification under Account security.\n' "$console"
-    if ! is_loopback "$access_ip"; then
+    if uses_internal_ca; then
         printf '  3. The browser warns about the certificate of the internal CA; compare it with `veilpost ca-fingerprint`.\n'
     fi
     return 0
@@ -400,21 +485,79 @@ start_stack() {
     printf 'Veilpost console: %s\n' "$console"
 }
 
-# apply_access KEY VALUE: rewrite one access setting and recreate the stack,
-# because only Compose can change the published port.
+# apply_access KEY VALUE [KEY VALUE...]: rewrite access settings and
+# recreate the stack, because only Compose can change the published port.
 apply_access() {
-    env_set "$1" "$2"
+    env_update "$@"
     load_settings
     compose up -d --wait --wait-timeout 180
     rm -f "$(ca_file)"
     wait_console
     printf 'The console now answers only at %s.\n' "$console"
-    if ! is_loopback "$access_ip"; then
+    if uses_internal_ca; then
         printf 'It uses HTTPS with the internal CA; check the browser warning with `veilpost ca-fingerprint`.\n'
     fi
 }
 
+# check_domain NAME: ask the backend whether a valid certificate covers
+# NAME; sets bind_domain to the canonical name.
+check_domain() {
+    output=$(backend access check-domain --json "$1") || :
+    line=$(printf '%s\n' "$output" | sed '/^[[:space:]]*$/d')
+    case "$line" in
+    '{'*'}') ;;
+    *) fail "The backend could not check $1; it reported the reason above." ;;
+    esac
+    bind_domain=$(json_field domain "$line")
+    valid_domain "$bind_domain" || fail 'Unexpected check-domain output.'
+    case "$line" in
+    *'"covered":true'*) printf 'A valid certificate covers %s (valid until %s).\n' "$bind_domain" "$(json_field notAfter "$line")" ;;
+    *) fail "No valid certificate covers $bind_domain. Issue one under Certificates in the console, then run bind-domain again." ;;
+    esac
+}
+
+# bind_domain_command NAME: serve the console only at https://NAME on port
+# 443 of the access IP; the IP port is kept for unbind-domain.
+bind_domain_command() {
+    check_domain "$1"
+    warn_dns "$bind_domain" "$access_ip"
+    port_listening 443 && [ "$access_port" != 443 ] && fail 'Port 443 is already in use on this host.'
+    ip_port=$(env_get VPN_ACCESS_IP_PORT)
+    [ -n "$access_domain" ] || ip_port=$access_port
+    apply_access VPN_ACCESS_DOMAIN "$bind_domain" VPN_ACCESS_IP_PORT "$ip_port" VPN_ACCESS_PORT 443
+    printf 'Access by IP is closed. `veilpost unbind-domain` restores it on %s.\n' "$(console_url "$access_ip" "$ip_port")"
+}
+
+# unbind_domain_command: remove the domain and serve the console on the IP
+# port it had before, or on a free one when that port is taken now. It needs
+# neither the console nor the certificate.
+unbind_domain_command() {
+    if [ -z "$access_domain" ]; then
+        # An earlier unbind may have rewritten .env and then failed while
+        # recreating the stack, so the containers may still serve the domain.
+        printf 'No domain is bound in %s; applying the IP settings.\n' "$env_file"
+        compose up -d --wait --wait-timeout 180
+        rm -f "$(ca_file)"
+        wait_console
+        printf 'The console answers only at %s.\n' "$console"
+        return 0
+    fi
+    port=$(env_get VPN_ACCESS_IP_PORT)
+    if ! valid_port "$port"; then
+        port=$(random_port)
+        printf 'The earlier IP port is not recorded; using port %s.\n' "$port"
+    elif [ "$port" != 443 ] && port_listening "$port"; then
+        port=$(random_port)
+        printf 'The earlier IP port is in use now; using port %s.\n' "$port"
+    fi
+    apply_access VPN_ACCESS_DOMAIN '' VPN_ACCESS_IP_PORT '' VPN_ACCESS_PORT "$port"
+}
+
 ca_fingerprint() {
+    if [ -n "$access_domain" ]; then
+        printf 'The console uses the certificate of %s from the certificate module; the internal CA is used only for IP access.\n' "$access_domain"
+        return 0
+    fi
     if is_loopback "$access_ip"; then
         printf 'The console uses plain HTTP on %s; the internal CA is used only for other addresses.\n' "$access_ip"
         return 0
@@ -494,8 +637,11 @@ Usage: veilpost COMMAND [ARGUMENTS]
   admin-reset-password USERNAME    Replace a forgotten password; revokes sessions
   admin-reset-two-factor USERNAME  Remove lost two-step verification; revokes sessions
   set-ip IP                 Serve the console on another IP address of this host
-  set-port PORT|random      Serve the console on another port
+  set-port PORT|random      Serve the console on another port (IP access only)
+  bind-domain DOMAIN        Serve the console only at https://DOMAIN on port 443
+  unbind-domain             Remove the domain and restore access by IP
   ca-fingerprint            Show the internal CA used for HTTPS on a non-loopback IP
+                            (not used while a domain is bound)
   upgrade VERSION           Install another release, for example v0.2.0
   version                   Show the installed release
 EOF
@@ -515,9 +661,10 @@ main() {
         ;;
     esac
     case "$0" in */*) script_parent=${0%/*} ;; *) script_parent=. ;; esac
+    [ "$command" != unbind-domain ] || recovering=true
     use_directory "$(CDPATH='' cd -- "$script_parent" && pwd -P)"
     # The installation's .env is the only source of these settings.
-    unset VPN_ACCESS_IP VPN_ACCESS_PORT COMPOSE_PROJECT_NAME
+    unset VPN_ACCESS_IP VPN_ACCESS_PORT VPN_ACCESS_DOMAIN VPN_ACCESS_IP_PORT COMPOSE_PROJECT_NAME
     case "$command" in
     status) status ;;
     logs)
@@ -552,12 +699,23 @@ main() {
     set-ip)
         [ "$#" -eq 1 ] || fail 'Give one IP address of this host.'
         ip=$(check_ip "$1") || exit 1
+        # A bound domain stays bound; its DNS record must follow the IP.
+        if [ -n "$access_domain" ]; then warn_dns "$access_domain" "$ip"; fi
         apply_access VPN_ACCESS_IP "$ip"
         ;;
     set-port)
         [ "$#" -eq 1 ] || fail 'Give a port, or random.'
+        [ -z "$access_domain" ] || fail "The console uses port 443 while $access_domain is bound; set-port applies to IP access only. Run \`veilpost unbind-domain\` first."
         if [ "$1" = random ]; then port=$(random_port); else port=$(check_port "$1" "$access_port") || exit 1; fi
         apply_access VPN_ACCESS_PORT "$port"
+        ;;
+    bind-domain)
+        [ "$#" -eq 1 ] || fail 'Give one domain, for example console.example.com.'
+        bind_domain_command "$1"
+        ;;
+    unbind-domain)
+        [ "$#" -eq 0 ] || fail 'unbind-domain takes no arguments.'
+        unbind_domain_command
         ;;
     ca-fingerprint) ca_fingerprint ;;
     upgrade)

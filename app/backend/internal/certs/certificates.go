@@ -243,7 +243,9 @@ func (s *Service) Reissue(ctx context.Context, session, id string) (Certificate,
 }
 
 // DeleteCertificate removes a certificate with its sealed key and stops a
-// running issuance. The ACME account stays for later requests.
+// running issuance. The ACME account stays for later requests. The
+// certificate served for the bound domain cannot be deleted while no other
+// one covers the domain (CERTIFICATE_IN_USE); expired ones always can.
 func (s *Service) DeleteCertificate(ctx context.Context, session, id string) error {
 	if _, err := s.auth.Authorize(ctx, session); err != nil {
 		return err
@@ -251,14 +253,26 @@ func (s *Service) DeleteCertificate(ctx context.Context, session, id string) err
 	if !idPattern.MatchString(id) {
 		return auth.Failure("CERTIFICATE_NOT_FOUND", 404)
 	}
-	result, err := s.db.ExecContext(ctx, "DELETE FROM certificates WHERE id=?", id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.inUse(ctx, tx, id); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, "DELETE FROM certificates WHERE id=?", id)
 	if err != nil {
 		return err
 	}
 	if count, _ := result.RowsAffected(); count != 1 {
 		return auth.Failure("CERTIFICATE_NOT_FOUND", 404)
 	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
 	s.cancelJob(id)
+	s.changed()
 	return nil
 }
 

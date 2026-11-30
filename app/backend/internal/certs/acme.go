@@ -381,6 +381,9 @@ func (s *Service) recordSuccess(ctx context.Context, id string, resource *certif
 	if err != nil && ctx.Err() == nil {
 		s.logger.Error("certificate issuance failed", "category", errIssuance)
 	}
+	if err == nil {
+		s.changed()
+	}
 	return nil
 }
 

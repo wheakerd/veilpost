@@ -60,6 +60,8 @@ make start
 
 在 **证书** 中填写域名，选择凭据并提交申请。Veilpost 使用 ACME DNS-01 验证域名，并自动续期证书。默认使用 Let's Encrypt，也支持自定义 ACME 目录。
 
+在生产安装中，证书还可以让控制台使用自己的域名：`veilpost bind-domain DOMAIN` 把控制台切换到 443 端口上的 `https://DOMAIN` 并关闭 IP 访问，`veilpost unbind-domain` 恢复 IP 访问。[域名绑定](docs/install.zh-CN.md#域名绑定)
+
 ### 设置账号和界面
 
 在 **账号安全** 中启用 TOTP 两步验证并保存恢复码。在 **偏好设置** 中选择主题、视觉模式或界面语言。界面默认跟随浏览器语言，支持简体中文、English、繁體中文和 Русский。

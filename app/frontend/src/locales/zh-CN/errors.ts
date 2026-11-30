@@ -51,6 +51,8 @@ const errors = {
         'EAB 信息无效：仅自定义 ACME 目录可用，且 HMAC Key 需为 base64url 编码。',
     CERTIFICATE_NOT_FOUND: '证书不存在，请刷新列表后重试。',
     CERTIFICATE_NOT_ISSUED: '证书尚未签发，暂时无法下载。',
+    CERTIFICATE_IN_USE:
+        '控制台的绑定域名正在使用此证书，且没有其他有效证书覆盖该域名。请先签发替代证书，或在主机上解绑域名。',
 }
 
 export type ErrorMessages = typeof errors

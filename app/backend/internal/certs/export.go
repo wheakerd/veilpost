@@ -2,11 +2,13 @@ package certs
 
 import (
 	"context"
+	"crypto"
 	"database/sql"
 	"log/slog"
 	"net/http"
 	"time"
 
+	"github.com/go-acme/lego/v4/certificate"
 	"github.com/go-acme/lego/v4/challenge"
 	"github.com/go-acme/lego/v4/challenge/dns01"
 )
@@ -93,6 +95,15 @@ func (s *Service) RecordFailure(ctx context.Context, id string, state JobState, 
 		j.notAfter = sql.NullInt64{Int64: state.NotAfter.UnixMilli(), Valid: true}
 	}
 	s.recordFailure(ctx, id, j, &issueFailure{code: code, detail: detail})
+}
+
+// RecordIssued stores a PEM chain (leaf first) and its private key for
+// request id as a successful issuance does, sealing the key.
+func (s *Service) RecordIssued(ctx context.Context, id string, chain []byte, key crypto.PrivateKey) error {
+	if failure := s.recordSuccess(ctx, id, &certificate.Resource{Certificate: chain}, key); failure != nil {
+		return failure
+	}
+	return nil
 }
 
 // Precheck returns the DNS propagation check used for one issuance bound to

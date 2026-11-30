@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,9 @@ type Config struct {
 	// VPN_ACCESS_PORT); both are zero when no access address is set.
 	AccessIP   netip.Addr
 	AccessPort int
+	// AccessDomain is the bound domain (VPN_ACCESS_DOMAIN). When set, the
+	// console answers only at https://AccessDomain, on port 443 of AccessIP.
+	AccessDomain string
 	// PublicOrigin is the only Origin accepted for write requests, derived
 	// from the access address; empty accepts any same-origin request.
 	PublicOrigin string
@@ -64,6 +68,9 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, fmt.Errorf("VPN_PUBLIC_ORIGIN is no longer supported; set VPN_ACCESS_IP and VPN_ACCESS_PORT")
 	}
 	if err := loadAccess(&cfg, value("VPN_ACCESS_IP", ""), value("VPN_ACCESS_PORT", "")); err != nil {
+		return Config{}, err
+	}
+	if err := loadDomain(&cfg, value("VPN_ACCESS_DOMAIN", "")); err != nil {
 		return Config{}, err
 	}
 	cfg.ProxyAdmin = value("VPN_PROXY_ADMIN", "")
@@ -136,5 +143,47 @@ func loadAccess(cfg *Config, ip, port string) error {
 		cfg.AccessHost = strings.TrimSuffix(cfg.AccessHost, ":"+port)
 	}
 	cfg.PublicOrigin = scheme + "://" + cfg.AccessHost
+	return nil
+}
+
+// domainLabel is one label of a domain in the form `veilpost-api access
+// check-domain` prints: lower case ASCII, Unicode already in Punycode.
+var domainLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// ValidDomain reports whether domain is a single DNS name of at least two
+// labels in canonical form, without a wildcard or trailing dot, whose last
+// label is not numeric.
+func ValidDomain(domain string) bool {
+	labels := strings.Split(domain, ".")
+	if len(domain) > 253 || len(labels) < 2 || strings.Trim(labels[len(labels)-1], "0123456789") == "" {
+		return false
+	}
+	for _, label := range labels {
+		if !domainLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
+}
+
+// loadDomain switches the accepted Host and Origin to the bound domain. A
+// domain is served only by the production proxy, over HTTPS on port 443 of
+// the access IP.
+func loadDomain(cfg *Config, domain string) error {
+	if domain == "" {
+		return nil
+	}
+	if !ValidDomain(domain) {
+		return fmt.Errorf("VPN_ACCESS_DOMAIN must be one lower-case DNS name such as console.example.com")
+	}
+	if cfg.Development {
+		return fmt.Errorf("VPN_ACCESS_DOMAIN requires VPN_ENV=production")
+	}
+	if cfg.AccessHost == "" || cfg.AccessPort != 443 {
+		return fmt.Errorf("VPN_ACCESS_DOMAIN requires VPN_ACCESS_IP and VPN_ACCESS_PORT=443")
+	}
+	cfg.AccessDomain = domain
+	cfg.AccessHost = domain
+	cfg.PublicOrigin = "https://" + domain
 	return nil
 }

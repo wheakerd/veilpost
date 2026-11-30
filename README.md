@@ -60,6 +60,8 @@ Add credentials in **DNS providers** that can manage records for your domains. S
 
 In **Certificates**, enter the domains, select the credentials, and submit the request. Veilpost validates domains with ACME DNS-01 and renews certificates automatically. It uses Let's Encrypt by default and supports custom ACME directories.
 
+On a production installation, a certificate also lets you serve the console at its own domain: `veilpost bind-domain DOMAIN` switches the console to `https://DOMAIN` on port 443 and closes access by IP, and `veilpost unbind-domain` restores it. [Domain binding](docs/install.md#domain-binding)
+
 ### Set up your account and interface
 
 In **Account security**, enable TOTP two-step verification and save your recovery codes. In **Preferences**, choose a theme, vision mode, or interface language. Veilpost follows your browser's language by default and supports 简体中文, English, 繁體中文, and Русский.

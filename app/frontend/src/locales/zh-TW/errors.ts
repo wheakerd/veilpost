@@ -51,4 +51,6 @@ export default {
         'EAB 資訊無效：僅自訂 ACME 目錄可用，且 HMAC Key 需為 base64url 編碼。',
     CERTIFICATE_NOT_FOUND: '憑證不存在，請重新整理列表後重試。',
     CERTIFICATE_NOT_ISSUED: '憑證尚未簽發，暫時無法下載。',
+    CERTIFICATE_IN_USE:
+        '主控台的綁定網域正在使用此憑證，且沒有其他有效憑證涵蓋該網域。請先簽發替代憑證，或在主機上解除綁定網域。',
 } satisfies ErrorMessages

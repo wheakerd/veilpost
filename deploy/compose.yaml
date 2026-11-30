@@ -21,6 +21,9 @@ services:
             # The only address the console answers under: the proxy's published port.
             VPN_ACCESS_IP: ${VPN_ACCESS_IP:-127.0.0.1}
             VPN_ACCESS_PORT: ${VPN_ACCESS_PORT:?set VPN_ACCESS_PORT in .env}
+            # A bound domain (`veilpost bind-domain`) replaces access by IP;
+            # VPN_ACCESS_PORT is then 443.
+            VPN_ACCESS_DOMAIN: ${VPN_ACCESS_DOMAIN:-}
             # The backend configures Caddy through its admin API on the control network.
             VPN_PROXY_ADMIN: http://caddy-admin:2019
             # Only the proxy's fixed control address may forward client addresses.
@@ -50,7 +53,8 @@ services:
         cap_drop: [ALL]
         security_opt: ['no-new-privileges:true']
         ports:
-            # The only published port; the backend publishes none.
+            # The only published port; the backend publishes none. With a
+            # bound domain it is 443, and no port 80 is published.
             - target: 8443
               published: ${VPN_ACCESS_PORT:?set VPN_ACCESS_PORT in .env}
               host_ip: ${VPN_ACCESS_IP:-127.0.0.1}

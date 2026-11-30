@@ -37,33 +37,54 @@ sudo sh veilpost-deploy/install.sh
 
 控制台只在配置的地址上应答，也只接受发往该地址的请求：
 
-| 控制台 IP   | 地址                    | 证书            |
-| ----------- | ----------------------- | --------------- |
-| 回环地址    | `http://127.0.0.1:PORT` | 无              |
-| 其他任意 IP | `https://IP:PORT`       | 本安装的内部 CA |
+| 控制台 IP           | 地址                    | 证书                   |
+| ------------------- | ----------------------- | ---------------------- |
+| 回环地址            | `http://127.0.0.1:PORT` | 无                     |
+| 其他任意 IP         | `https://IP:PORT`       | 本安装的内部 CA        |
+| 任意 IP，已绑定域名 | `https://DOMAIN`        | 在**证书**中签发的证书 |
 
 使用回环地址时，从另一台电脑通过使用相同本地端口的 SSH 隧道访问控制台，因为控制台只接受自己的地址：`ssh -L PORT:127.0.0.1:PORT host`，然后打开 `http://127.0.0.1:PORT`。
 
 使用其他 IP 地址时，代理会在其数据卷中创建私有证书颁发机构，并为该 IP 签发证书。浏览器不认识这个颁发机构，因此会警告一次。继续之前，请用 `veilpost ca-fingerprint` 核对警告中的证书，该命令打印根证书的 SHA-256 指纹。新安装会创建新的颁发机构。
 
-使用 `veilpost set-ip IP` 或 `veilpost set-port PORT`（`random` 选取空闲端口）更改地址。两者都会改写 `.env` 并重建容器。安装脚本和 `set-ip` 接受属于本机的 IPv4 地址。
+使用 `veilpost set-ip IP` 或 `veilpost set-port PORT`（`random` 选取空闲端口）更改地址。两者都会改写 `.env` 并重建容器。安装脚本和 `set-ip` 接受属于本机的 IPv4 地址。`set-port` 只适用于 IP 访问；已绑定域名时它会拒绝执行。`set-ip` 会保留已绑定的域名，并在域名的 DNS 记录未指向新 IP 时发出警告。
+
+## 域名绑定
+
+绑定域名后，控制台只在控制台 IP 的 443 端口上以 `https://DOMAIN` 应答，使用控制台证书模块签发的证书，并关闭 IP 访问。
+
+1. 通过 IP 地址登录，在 **DNS 服务商**中添加凭据，并在**证书**中为该域名（或覆盖它的通配符域名）签发证书。
+2. 将该域名的 DNS 记录指向控制台 IP，或指向把 443 端口转发到它的地址。
+3. 在主机上运行 `veilpost bind-domain console.example.com`。它会询问后端是否有有效证书覆盖该域名（`veilpost-api access check-domain`），在域名未解析到控制台 IP 时发出警告，把域名写入 `.env` 并重建栈。主机上的 443 端口必须空闲。
+
+绑定域名期间：
+
+- 代理只在控制台 IP 上发布 443 端口；没有 80 端口监听，也没有从 HTTP 的跳转。响应只为该域名带有 `Strict-Transport-Security: max-age=31536000`，不含 `includeSubDomains` 或 `preload`。
+- 通过 IP 或任何其他名称发起的连接会在 TLS 握手时失败；`Host` 不同的请求得到 `421`。后端也会按该域名检查 `Host` 和 `Origin`。
+- 后端在启动时、每次续期后，以及代理丢失配置时（例如重启后），通过内部网络把证书加载到代理。私钥从不写入代理的数据卷。
+- 有多张证书覆盖该域名时，使用最晚到期的那张。没有其他有效证书覆盖该域名时，正在使用的证书不能删除。
+- 如果不再有有效证书覆盖该域名（已删除、已过期，或续期持续失败直到过期），后端会记录错误，代理拒绝所有 TLS 连接；IP 访问仍然关闭。新签发的证书无需重启即可生效。
+
+`veilpost unbind-domain` 移除域名，并在绑定前使用的 IP 和端口上重新提供控制台（该端口被占用时改用空闲端口）。它完全在主机上运行，因此是域名、DNS 或证书出现故障时的恢复方式。
 
 ## 管理命令
 
-| 命令                                       | 用途                                 |
-| ------------------------------------------ | ------------------------------------ |
-| `veilpost status`                          | 容器、控制台地址及其是否应答         |
-| `veilpost logs [-f] [backend\|proxy]`      | 最近的日志                           |
-| `veilpost start` / `stop` / `restart`      | 启动、停止或重启栈                   |
-| `veilpost setup-token`                     | 打印初始化链接，直到首个管理员创建   |
-| `veilpost admin-create [USERNAME]`         | 在终端中创建管理员                   |
-| `veilpost admin-reset-password USERNAME`   | 替换遗忘的密码并撤销该账号的会话     |
-| `veilpost admin-reset-two-factor USERNAME` | 移除丢失的两步验证并撤销该账号的会话 |
-| `veilpost set-ip IP`                       | 在本机的另一个 IP 地址上提供控制台   |
-| `veilpost set-port PORT\|random`           | 在另一个端口上提供控制台             |
-| `veilpost ca-fingerprint`                  | 内部 CA 的指纹（仅限非回环 IP）      |
-| `veilpost upgrade VERSION`                 | 安装另一个版本的部署文件和镜像       |
-| `veilpost version`                         | 已安装的版本                         |
+| 命令                                       | 用途                                              |
+| ------------------------------------------ | ------------------------------------------------- |
+| `veilpost status`                          | 容器、控制台地址及其是否应答                      |
+| `veilpost logs [-f] [backend\|proxy]`      | 最近的日志                                        |
+| `veilpost start` / `stop` / `restart`      | 启动、停止或重启栈                                |
+| `veilpost setup-token`                     | 打印初始化链接，直到首个管理员创建                |
+| `veilpost admin-create [USERNAME]`         | 在终端中创建管理员                                |
+| `veilpost admin-reset-password USERNAME`   | 替换遗忘的密码并撤销该账号的会话                  |
+| `veilpost admin-reset-two-factor USERNAME` | 移除丢失的两步验证并撤销该账号的会话              |
+| `veilpost set-ip IP`                       | 在本机的另一个 IP 地址上提供控制台                |
+| `veilpost set-port PORT\|random`           | 在另一个端口上提供控制台（仅限 IP 访问）          |
+| `veilpost bind-domain DOMAIN`              | 只在 443 端口以 `https://DOMAIN` 提供控制台       |
+| `veilpost unbind-domain`                   | 移除域名并恢复 IP 访问                            |
+| `veilpost ca-fingerprint`                  | 内部 CA 的指纹（仅限非回环 IP；绑定域名时不适用） |
+| `veilpost upgrade VERSION`                 | 安装另一个版本的部署文件和镜像                    |
+| `veilpost version`                         | 已安装的版本                                      |
 
 管理员命令从终端无回显读取密码，或从标准输入读取一行；密码从不出现在参数或环境变量中。用户名为 3–64 位 ASCII 字母、数字、点、下划线或连字符；密码至少 12 个字符。后端操作以 `veilpost-api` 命令在后端容器内运行。
 
@@ -71,14 +92,15 @@ sudo sh veilpost-deploy/install.sh
 
 ## 文件与数据
 
-| 路径或数据卷          | 内容                                                                    |
-| --------------------- | ----------------------------------------------------------------------- |
-| `/opt/veilpost/.env`  | `COMPOSE_PROJECT_NAME`、`VPN_ACCESS_IP`、`VPN_ACCESS_PORT`；权限 `0600` |
-| `compose.yaml`        | 栈定义，两个镜像均按摘要固定                                            |
-| `veilpost`            | 管理脚本                                                                |
-| `proxy-ca.crt`        | 内部 CA 根证书的公开副本，`veilpost` 用它检查控制台                     |
-| `backend-data` 数据卷 | SQLite 数据库和 `master.key`                                            |
-| `proxy-data` 数据卷   | 内部 CA 及代理的证书                                                    |
+| 路径或数据卷          | 内容                                                                                                                |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `/opt/veilpost/.env`  | `COMPOSE_PROJECT_NAME`、`VPN_ACCESS_IP`、`VPN_ACCESS_PORT`；权限 `0600`                                             |
+|                       | 绑定域名时还有 `VPN_ACCESS_DOMAIN`、`VPN_ACCESS_PORT=443` 和 `VPN_ACCESS_IP_PORT`（`unbind-domain` 恢复的 IP 端口） |
+| `compose.yaml`        | 栈定义，两个镜像均按摘要固定                                                                                        |
+| `veilpost`            | 管理脚本                                                                                                            |
+| `proxy-ca.crt`        | 内部 CA 根证书的公开副本，`veilpost` 用它检查控制台                                                                 |
+| `backend-data` 数据卷 | SQLite 数据库和 `master.key`                                                                                        |
+| `proxy-data` 数据卷   | 内部 CA 及代理的证书                                                                                                |
 
 请在栈停止时（`veilpost stop`）备份 `backend-data` 数据卷；数据库和 `master.key` 必须一起保存。切勿对安装执行 `docker compose down -v`：它会删除两个数据卷。
 

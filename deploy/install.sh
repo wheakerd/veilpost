@@ -332,7 +332,7 @@ install_main() {
         esac
     done
     # The installation's .env becomes the only source of these settings.
-    unset VPN_ACCESS_IP VPN_ACCESS_PORT COMPOSE_PROJECT_NAME
+    unset VPN_ACCESS_IP VPN_ACCESS_PORT VPN_ACCESS_DOMAIN VPN_ACCESS_IP_PORT COMPOSE_PROJECT_NAME
     safe_directory "$install_dir"
     ensure_dependencies
     locate_bundle
@@ -358,7 +358,7 @@ install_main() {
     install_command
     printf 'Starting Veilpost on %s...\n' "$console"
     start_stack
-    if ! is_loopback "$access_ip"; then
+    if uses_internal_ca; then
         printf 'HTTPS uses a certificate from the internal CA of this installation, so browsers warn once.\n'
         ca_fingerprint
     fi

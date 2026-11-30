@@ -87,7 +87,7 @@ RELEASE_DIR=.runtime/release-preview IMAGE_DIR=.runtime/image-preview make relea
 4. `make check` 和 `make build`。
 5. 失败时保留浏览器诊断产物 7 天。
 6. 使用一次性 Compose 环境检查认证和数据持久化。
-7. 构建生产镜像，用 `deploy/install.sh` 安装为一次性项目 `veilpost-ci-prod`，并用 `scripts/production-smoke.py` 检查：使用初始化令牌完成首次初始化、代理的路由和安全响应头、代理重启后的重新配置，以及宿主机无法访问内部网络。
+7. 构建生产镜像，用 `deploy/install.sh` 安装为一次性项目 `veilpost-ci-prod`，并用 `scripts/production-smoke.py` 检查：使用初始化令牌完成首次初始化、代理的路由和安全响应头、代理重启后的重新配置、宿主机无法访问内部网络，以及域名绑定。域名测试中，脚本用 Go 构建仅供测试的 `app/backend/tests/stack/seedcert`，把临时 CA 为 `console.veilpost.test` 签发的证书写入已停止的后端数据卷，运行 `veilpost bind-domain` 和 `unbind-domain`，并检查：`bind-domain` 对未被证书覆盖的域名失败、只在 443 端口提供 HTTPS、代理出示所写入的证书（代理重启后也是如此）、HSTS、拒绝 IP 访问、私钥不落入代理的文件、`CERTIFICATE_IN_USE`、绑定域名期间拒绝 `set-port`，以及 `unbind-domain` 恢复 IP 访问。CI 的 `production` 任务会安装 Go 以构建该程序。它要求 `127.0.0.1` 上的 443 端口空闲。若主机的 443 端口有应答但没有进程在其上监听（例如被 NAT 重定向占用），本地运行可设置 `VPN_SMOKE_HTTPS_PORT=PORT`：脚本只在一次性安装中把域名发布到该端口，并报告未验证 443 端口的发布。若有进程在 443 端口监听，`veilpost bind-domain` 会像在真实主机上一样拒绝绑定，该变量也无济于事。CI 从不设置它，随发布提供的 `veilpost` 管理脚本也不读取它。
 
 GitHub Actions 从 `.github/workflows/` 发现工作流 YAML。适配其他 CI 平台时，在运行器上安装仓库指定版本的工具链和 Playwright Chromium，再从仓库根目录运行 `make install`、`make check` 和 `make build`。支持 Docker 的运行器还可执行一次性 Compose 冒烟检查。
 

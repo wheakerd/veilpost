@@ -51,13 +51,15 @@ type Service struct {
 	skipPropagation  bool
 	cloudflareURL    string
 
-	mu      sync.Mutex
-	ctx     context.Context
-	cancel  context.CancelFunc
-	jobs    map[string]context.CancelFunc
-	slots   chan struct{}
-	running sync.WaitGroup
-	stopped chan struct{}
+	mu          sync.Mutex
+	boundDomain string
+	onChange    func()
+	ctx         context.Context
+	cancel      context.CancelFunc
+	jobs        map[string]context.CancelFunc
+	slots       chan struct{}
+	running     sync.WaitGroup
+	stopped     chan struct{}
 }
 
 func New(authentication *auth.Service, logger *slog.Logger) *Service {
@@ -128,8 +130,12 @@ func (s *Service) loop(ctx context.Context) {
 // that is due.
 func (s *Service) Check(ctx context.Context) error {
 	now := s.now().UnixMilli()
-	if _, err := s.db.ExecContext(ctx, "UPDATE certificates SET status='expired',updated_at=? WHERE status='valid' AND not_after<=?", now, now); err != nil {
+	result, err := s.db.ExecContext(ctx, "UPDATE certificates SET status='expired',updated_at=? WHERE status='valid' AND not_after<=?", now, now)
+	if err != nil {
 		return err
+	}
+	if count, _ := result.RowsAffected(); count > 0 {
+		s.changed()
 	}
 	rows, err := s.db.QueryContext(ctx, "SELECT id FROM certificates WHERE renew_at IS NOT NULL AND renew_at<=? ORDER BY renew_at", now)
 	if err != nil {

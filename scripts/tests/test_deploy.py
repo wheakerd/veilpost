@@ -17,19 +17,24 @@ ROOT = Path(__file__).resolve().parents[2]
 MANAGER = ROOT / 'deploy/veilpost'
 INSTALLER = ROOT / 'deploy/install.sh'
 TOOLS = ('awk', 'sed', 'grep', 'od', 'tr', 'mktemp', 'chmod', 'mv', 'cp', 'rm', 'mkdir', 'cat', 'tail',
-         'sleep', 'date', 'openssl', 'tar', 'env', 'stty', 'printf', 'pwd')
+         'sleep', 'date', 'openssl', 'tar', 'env', 'stty', 'printf', 'pwd', 'sort')
 
 FAKE_DOCKER = r'''#!/bin/sh
 printf '%s\n' "$*" >> "$STATE/docker"
 case "$*" in
 info) exit 0 ;;
 'compose version') echo 'Docker Compose version v5'; exit 0 ;;
+*' exec -T backend /usr/local/bin/veilpost-api access check-domain --json '*)
+    cat "$STATE/check" 2>/dev/null
+    exit "${CHECK_RESULT:-0}"
+    ;;
 *' exec -T backend /usr/local/bin/veilpost-api setup-token --json')
     n=$(cat "$STATE/tokens" 2>/dev/null || echo 0)
     n=$((n + 1))
     echo "$n" > "$STATE/tokens"
     sed -n "${n}p" "$STATE/events"
     ;;
+*' up -d '*) exit "${UP_RESULT:-0}" ;;
 *' exec -T backend '*)
     cat > "$STATE/stdin"
     echo 'Account created.'
@@ -56,6 +61,13 @@ esac
 '''
 
 
+FAKE_GETENT = r'''#!/bin/sh
+printf '%s\n' "$*" >> "$STATE/getent"
+[ -f "$STATE/hosts" ] || exit 2
+cat "$STATE/hosts"
+'''
+
+
 class ScriptTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -69,7 +81,7 @@ class ScriptTest(unittest.TestCase):
             found = shutil.which(tool)
             if found:
                 (self.bin / tool).symlink_to(found)
-        for name, body in (('docker', FAKE_DOCKER), ('curl', FAKE_CURL)):
+        for name, body in (('docker', FAKE_DOCKER), ('curl', FAKE_CURL), ('getent', FAKE_GETENT)):
             path = self.bin / name
             path.write_text(body)
             path.chmod(0o755)
@@ -89,13 +101,13 @@ class ScriptTest(unittest.TestCase):
         path = self.state / name
         return path.read_text().splitlines() if path.exists() else []
 
-    def installation(self, ip='127.0.0.1', port='23456'):
+    def installation(self, ip='127.0.0.1', port='23456', extra=''):
         """An installed manager with its settings, as install.sh leaves it."""
         directory = self.root / 'veilpost'
         directory.mkdir()
         shutil.copy(MANAGER, directory / 'veilpost')
         shutil.copy(ROOT / 'deploy/compose.yaml', directory / 'compose.yaml')
-        (directory / '.env').write_text(f'COMPOSE_PROJECT_NAME=veilpost-test\nVPN_ACCESS_IP={ip}\nVPN_ACCESS_PORT={port}\n')
+        (directory / '.env').write_text(f'COMPOSE_PROJECT_NAME=veilpost-test\nVPN_ACCESS_IP={ip}\nVPN_ACCESS_PORT={port}\n{extra}')
         (directory / '.env').chmod(0o600)
         return directory
 
@@ -169,6 +181,26 @@ class SettingsTests(ScriptTest):
         self.assertEqual([line for line in lines if line.startswith('VPN_ACCESS_PORT=')], ['VPN_ACCESS_PORT=24000'])
         self.assertEqual(self.ok('env_file=$1/.env; env_get VPN_ACCESS_PORT', str(directory)), '24000\n')
         self.assertEqual(list(directory.glob('.env.*')), [])
+
+    def test_settings_rewrite_failures_keep_the_file(self):
+        directory = self.root / 'install'
+        directory.mkdir()
+        env = directory / '.env'
+        env.write_text('VPN_ACCESS_PORT=1\n')
+        env.chmod(0o600)
+        # A file that holds only the replaced key is not an error (grep exits 1).
+        self.ok('dir=$1; env_file=$1/.env; env_update VPN_ACCESS_PORT 2 VPN_ACCESS_DOMAIN ""', str(directory))
+        self.assertEqual(env.read_text(), 'VPN_ACCESS_PORT=2\n')
+        # An unreadable file is (grep exits 2): nothing changes, nothing is left behind.
+        env.chmod(0)
+        self.addCleanup(env.chmod, 0o600)
+        for snippet in ('env_update VPN_ACCESS_PORT 3 VPN_ACCESS_DOMAIN console.example.com', 'env_set VPN_ACCESS_PORT 3'):
+            result = self.library(f'dir=$1; env_file=$1/.env; {snippet}', str(directory))
+            self.assertNotEqual(result.returncode, 0, snippet)
+            self.assertIn('left unchanged', result.stderr)
+            self.assertEqual(sorted(path.name for path in directory.iterdir()), ['.env'])
+        env.chmod(0o600)
+        self.assertEqual(env.read_text(), 'VPN_ACCESS_PORT=2\n')
 
     def test_invalid_settings_are_refused(self):
         directory = self.installation()
@@ -295,9 +327,196 @@ class ManagerTests(ScriptTest):
         self.assertEqual(self.trace('curl'), [])
 
     def test_unknown_command(self):
-        result = self.manage(self.installation(), 'bind-domain', 'console.example')
+        result = self.manage(self.installation(), 'serve-everywhere', 'console.example')
         self.assertEqual(result.returncode, 2)
         self.assertIn('Usage: veilpost', result.stderr)
+
+
+class DomainTests(ScriptTest):
+    BOUND = 'VPN_ACCESS_DOMAIN=console.example.com\nVPN_ACCESS_IP_PORT=23456\n'
+
+    def covered(self, domain='console.example.com', covered=True):
+        (self.state / 'check').write_text(
+            f'{{"domain":"{domain}","covered":{"true" if covered else "false"},"certificateId":"AAAAAAAAAAAAAAAAAAAAAA","notAfter":"2027-03-01T00:00:00Z"}}\n')
+
+    def settings(self, directory):
+        return dict(line.split('=', 1) for line in (directory / '.env').read_text().splitlines() if '=' in line and not line.startswith('#'))
+
+    def test_domain_names(self):
+        for value in ('console.example.com', 'a.b', 'xn--xcrx5b1z3a.example', 'a-1.example', 'x' * 63 + '.example'):
+            self.assertEqual(self.library('valid_domain "$1"', value).returncode, 0, value)
+        for value in ('', 'localhost', 'Console.example.com', '*.example.com', 'console.example.com.', '.example.com',
+                      'a..b', '-a.example', 'a-.example', 'a.-b.example', '192.0.2.10', 'a.123', 'x' * 64 + '.example',
+                      'console.example.com:443', 'a b.example', 'a_b.example', "a'b.example", 'a.b/c'):
+            self.assertNotEqual(self.library('valid_domain "$1"', value).returncode, 0, value)
+
+    def test_bind_domain_switches_to_port_443_and_keeps_the_ip_port(self):
+        directory = self.installation()
+        self.covered()
+        (self.state / 'hosts').write_text('127.0.0.1       STREAM console.example.com\n')
+        result = self.manage(directory, 'bind-domain', 'Console.Example.com', tcp_tables=str(self.root / 'none'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        settings = self.settings(directory)
+        self.assertEqual((settings['VPN_ACCESS_DOMAIN'], settings['VPN_ACCESS_PORT'], settings['VPN_ACCESS_IP_PORT'], settings['VPN_ACCESS_IP']),
+                         ('console.example.com', '443', '23456', '127.0.0.1'))
+        self.assertEqual(stat.S_IMODE((directory / '.env').stat().st_mode), 0o600)
+        self.assertEqual(list(directory.glob('.env.*')), [])
+        commands = self.trace('docker')
+        check, = [line for line in commands if 'check-domain' in line]
+        # The name goes to the backend as typed; the backend returns the canonical one.
+        self.assertTrue(check.endswith('exec -T backend /usr/local/bin/veilpost-api access check-domain --json Console.Example.com'))
+        self.assertTrue(any(line.endswith('up -d --wait --wait-timeout 180') for line in commands))
+        self.assertLess(commands.index(check), [i for i, line in enumerate(commands) if line.endswith('up -d --wait --wait-timeout 180')][0])
+        # The console is checked at the access IP with the system's trusted roots.
+        ready = [line for line in self.trace('curl') if line.endswith('https://console.example.com/api/ready')]
+        self.assertTrue(ready)
+        self.assertTrue(all('--resolve console.example.com:443:127.0.0.1' in line and '--cacert' not in line for line in ready))
+        self.assertIn('https://console.example.com', result.stdout)
+        self.assertIn('unbind-domain', result.stdout)
+        self.assertIn('http://127.0.0.1:23456', result.stdout)
+        self.assertNotIn('WARNING', result.stderr)
+
+    def test_bind_domain_warns_about_dns(self):
+        for hosts, warning in ((None, 'does not resolve'), ('198.51.100.7    STREAM console.example.com\n', 'resolves to 198.51.100.7')):
+            with self.subTest(hosts=hosts):
+                shutil.rmtree(self.root / 'veilpost', ignore_errors=True)
+                (self.state / 'hosts').unlink(missing_ok=True)
+                if hosts:
+                    (self.state / 'hosts').write_text(hosts)
+                self.covered()
+                result = self.manage(self.installation(), 'bind-domain', 'console.example.com', tcp_tables=str(self.root / 'none'))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('WARNING: console.example.com ' + warning, result.stderr)
+        (self.bin / 'getent').unlink()
+        shutil.rmtree(self.root / 'veilpost')
+        result = self.manage(self.installation(), 'bind-domain', 'console.example.com', tcp_tables=str(self.root / 'none'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('getent is missing', result.stderr)
+
+    def test_bind_domain_needs_a_covering_certificate(self):
+        directory = self.installation()
+        before = (directory / '.env').read_text()
+        self.covered(covered=False)
+        result = self.manage(directory, 'bind-domain', 'console.example.com', CHECK_RESULT='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('No valid certificate covers console.example.com', result.stderr)
+        # Unexpected backend output and failed checks change nothing either.
+        for output in ('', 'not json', '{"domain":"evil example","covered":true}', '{"domain":"*.example.com","covered":true}'):
+            (self.state / 'check').write_text(output + '\n')
+            result = self.manage(directory, 'bind-domain', 'console.example.com')
+            self.assertNotEqual(result.returncode, 0, output)
+        for args in (('bind-domain',), ('bind-domain', 'a.example', 'b.example')):
+            self.assertNotEqual(self.manage(directory, *args).returncode, 0, args)
+        self.assertEqual((directory / '.env').read_text(), before)
+        self.assertFalse(any(' up ' in line for line in self.trace('docker')))
+
+    def test_bind_domain_needs_port_443(self):
+        directory = self.installation()
+        self.covered()
+        table = self.root / 'tcp'
+        table.write_text('  sl  local_address rem_address   st\n   0: 00000000:01BB 00000000:0000 0A\n')
+        result = self.manage(directory, 'bind-domain', 'console.example.com', tcp_tables=str(table))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Port 443 is already in use', result.stderr)
+        self.assertNotIn('VPN_ACCESS_DOMAIN', (directory / '.env').read_text())
+
+    def test_unbind_domain_restores_the_ip_port_without_the_console(self):
+        directory = self.installation(port='443', extra=self.BOUND)
+        result = self.manage(directory, 'unbind-domain', tcp_tables=str(self.root / 'none'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        settings = self.settings(directory)
+        self.assertEqual(settings['VPN_ACCESS_PORT'], '23456')
+        self.assertNotIn('VPN_ACCESS_DOMAIN', settings)
+        self.assertNotIn('VPN_ACCESS_IP_PORT', settings)
+        self.assertEqual(stat.S_IMODE((directory / '.env').stat().st_mode), 0o600)
+        # No backend command: recovery works while the domain or certificate is broken.
+        self.assertFalse(any(' exec ' in line for line in self.trace('docker')))
+        self.assertTrue(any(line.endswith('up -d --wait --wait-timeout 180') for line in self.trace('docker')))
+        self.assertIn('The console now answers only at http://127.0.0.1:23456', result.stdout)
+        # A retry after an unbind that failed while recreating the stack
+        # (.env already in IP mode) still applies the IP settings.
+        (self.state / 'docker').unlink()
+        (self.state / 'curl').unlink()
+        result = self.manage(directory, 'unbind-domain')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('No domain is bound', result.stdout)
+        self.assertTrue(any(line.endswith('up -d --wait --wait-timeout 180') for line in self.trace('docker')))
+        self.assertTrue(any(line.endswith('http://127.0.0.1:23456/api/ready') for line in self.trace('curl')))
+        self.assertIn('The console answers only at http://127.0.0.1:23456', result.stdout)
+        self.assertFalse(any(' exec ' in line for line in self.trace('docker')))
+
+    def test_unbind_domain_retry_after_a_failed_recreation(self):
+        directory = self.installation(port='443', extra=self.BOUND)
+        failed = self.manage(directory, 'unbind-domain', UP_RESULT='1', tcp_tables=str(self.root / 'none'))
+        self.assertNotEqual(failed.returncode, 0)
+        # .env is already in IP mode while the old containers may still serve the domain.
+        self.assertNotIn('VPN_ACCESS_DOMAIN', self.settings(directory))
+        retry = self.manage(directory, 'unbind-domain')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        ups = [line for line in self.trace('docker') if line.endswith('up -d --wait --wait-timeout 180')]
+        self.assertEqual(len(ups), 2)
+        self.assertIn('The console answers only at http://127.0.0.1:23456', retry.stdout)
+
+    def test_unbind_domain_recovers_from_broken_settings(self):
+        directory = self.installation(port='443', extra='VPN_ACCESS_DOMAIN=Not A Domain\n')
+        self.assertNotEqual(self.manage(directory, 'status').returncode, 0)
+        result = self.manage(directory, 'unbind-domain', tcp_tables=str(self.root / 'none'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('not recorded', result.stdout)
+        settings = self.settings(directory)
+        self.assertNotIn('VPN_ACCESS_DOMAIN', settings)
+        self.assertTrue(10000 <= int(settings['VPN_ACCESS_PORT']) <= 32767)
+
+    def test_unbind_domain_avoids_a_taken_port(self):
+        directory = self.installation(port='443', extra=self.BOUND)
+        table = self.root / 'tcp'
+        table.write_text('  sl  local_address rem_address   st\n   0: 0100007F:5BA0 00000000:0000 0A\n')
+        result = self.manage(directory, 'unbind-domain', tcp_tables=str(table))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('in use now', result.stdout)
+        self.assertNotEqual(self.settings(directory)['VPN_ACCESS_PORT'], '23456')
+
+    def test_domain_mode_commands(self):
+        directory = self.installation(port='443', extra=self.BOUND)
+        before = (directory / '.env').read_text()
+        result = self.manage(directory, 'set-port', '24000')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('set-port applies to IP access only', result.stderr)
+        self.assertEqual((directory / '.env').read_text(), before)
+        result = self.manage(directory, 'status')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Console: https://console.example.com (ready)', result.stdout)
+        result = self.manage(directory, 'ca-fingerprint')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('certificate module', result.stdout)
+        # set-ip keeps the domain and checks its DNS record against the new IP.
+        trie = self.root / 'fib_trie'
+        trie.write_text('Main:\n     |-- 192.0.2.10\n        /32 host LOCAL\n')
+        (self.state / 'hosts').write_text('127.0.0.1       STREAM console.example.com\n')
+        result = self.manage(directory, 'set-ip', '192.0.2.10', fib_trie=str(trie))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('resolves to 127.0.0.1, not to the access IP 192.0.2.10', result.stderr)
+        settings = self.settings(directory)
+        self.assertEqual((settings['VPN_ACCESS_IP'], settings['VPN_ACCESS_DOMAIN'], settings['VPN_ACCESS_PORT']), ('192.0.2.10', 'console.example.com', '443'))
+        self.assertIn('The console now answers only at https://console.example.com', result.stdout)
+                # The domain wins over settings in the caller's environment.
+        result = self.manage(directory, 'status', VPN_ACCESS_DOMAIN='other.example.com')
+        self.assertIn('https://console.example.com', result.stdout)
+
+    def test_setup_links_use_the_domain(self):
+        directory = self.installation(port='443', extra=self.BOUND)
+        (self.state / 'events').write_text('{"event":"token","token":"domain-fixture","expiresAt":"2099-01-01T00:00:00Z",'
+                                           '"url":"https://console.example.com/setup#token=domain-fixture"}\n')
+        result = self.manage(directory, 'setup-token', setup_poll='0')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('https://console.example.com/setup#token=domain-fixture', result.stdout)
+        self.assertIn('Sign in at https://console.example.com/login', result.stdout)
+        self.assertNotIn('ca-fingerprint', result.stdout)
+        # A link for the old IP address is not accepted.
+        (self.state / 'tokens').unlink()
+        (self.state / 'events').write_text('{"event":"token","token":"x","expiresAt":"2099-01-01T00:00:00Z",'
+                                           '"url":"http://127.0.0.1:23456/setup#token=x"}\n')
+        self.assertIn('Unexpected setup-token output', self.manage(directory, 'setup-token').stderr)
 
 
 class InstallerTests(ScriptTest):
@@ -371,6 +590,19 @@ class InstallerTests(ScriptTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('Keeping the settings', result.stdout)
         self.assertIn('VPN_ACCESS_PORT=24555', (target / '.env').read_text())
+
+    def test_reinstall_keeps_a_bound_domain(self):
+        target = self.root / 'veilpost'
+        target.mkdir()
+        settings = ('COMPOSE_PROJECT_NAME=veilpost-test\nVPN_ACCESS_IP=192.0.2.10\nVPN_ACCESS_PORT=443\n'
+                    'VPN_ACCESS_DOMAIN=console.example.com\nVPN_ACCESS_IP_PORT=24555\n')
+        (target / '.env').write_text(settings)
+        result = self.install('--dir', str(target), VPN_SETUP_WAIT='false')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((target / '.env').read_text(), settings)
+        self.assertIn('Starting Veilpost on https://console.example.com', result.stdout)
+        self.assertNotIn('internal CA', result.stdout)
+        self.assertTrue(any('--resolve console.example.com:443:192.0.2.10' in line for line in self.trace('curl')))
 
     def test_non_interactive_defaults_and_refusals(self):
         target = self.root / 'veilpost'

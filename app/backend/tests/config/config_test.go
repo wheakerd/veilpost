@@ -169,3 +169,61 @@ func TestProxyAdmin(t *testing.T) {
 		t.Fatal("the proxy needs the access address")
 	}
 }
+
+func TestBoundDomain(t *testing.T) {
+	domain := map[string]string{"VPN_ACCESS_IP": "192.0.2.10", "VPN_ACCESS_PORT": "443", "VPN_ACCESS_DOMAIN": "console.example.com"}
+	with := func(changes map[string]string) map[string]string {
+		values := map[string]string{}
+		for key, value := range domain {
+			values[key] = value
+		}
+		for key, value := range changes {
+			if value == "-" {
+				delete(values, key)
+			} else {
+				values[key] = value
+			}
+		}
+		return values
+	}
+	cfg, err := fromValues(domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The domain replaces the IP as the only accepted Host and Origin.
+	if cfg.AccessDomain != "console.example.com" || cfg.AccessHost != "console.example.com" || cfg.PublicOrigin != "https://console.example.com" ||
+		cfg.AccessIP != netip.MustParseAddr("192.0.2.10") || cfg.AccessPort != 443 {
+		t.Fatalf("domain mode: %+v", cfg)
+	}
+	// Any access IP, loopback included, is served over HTTPS for a domain.
+	if cfg, err := fromValues(with(map[string]string{"VPN_ACCESS_IP": "127.0.0.1"})); err != nil || cfg.PublicOrigin != "https://console.example.com" {
+		t.Fatalf("loopback with a domain: %+v %v", cfg, err)
+	}
+	// An empty value is no domain.
+	if cfg, err := fromValues(with(map[string]string{"VPN_ACCESS_DOMAIN": "", "VPN_ACCESS_PORT": "8443"})); err != nil || cfg.AccessDomain != "" || cfg.AccessHost != "192.0.2.10:8443" {
+		t.Fatalf("empty domain: %+v %v", cfg, err)
+	}
+	for name, changes := range map[string]map[string]string{
+		"development": {"VPN_ENV": "development"},
+		"other port":  {"VPN_ACCESS_PORT": "8443"},
+		"no address":  {"VPN_ACCESS_IP": "-", "VPN_ACCESS_PORT": "-"},
+		"upper case":  {"VPN_ACCESS_DOMAIN": "Console.example.com"},
+		"wildcard":    {"VPN_ACCESS_DOMAIN": "*.example.com"},
+		"single":      {"VPN_ACCESS_DOMAIN": "localhost"},
+		"trailing":    {"VPN_ACCESS_DOMAIN": "console.example.com."},
+		"numeric":     {"VPN_ACCESS_DOMAIN": "192.0.2.10"},
+		"port":        {"VPN_ACCESS_DOMAIN": "console.example.com:443"},
+		"unicode":     {"VPN_ACCESS_DOMAIN": "控制台.example"},
+		"hyphen":      {"VPN_ACCESS_DOMAIN": "-console.example.com"},
+		"url":         {"VPN_ACCESS_DOMAIN": "https://console.example.com"},
+	} {
+		if _, err := fromValues(with(changes)); err == nil || !strings.Contains(err.Error(), "VPN_ACCESS_DOMAIN") {
+			t.Fatalf("%s: expected VPN_ACCESS_DOMAIN to be refused, got %v", name, err)
+		}
+	}
+	for _, valid := range []string{"console.example.com", "xn--3ds443g.example", "a.b", "a-1.example"} {
+		if !config.ValidDomain(valid) {
+			t.Fatalf("%s must be valid", valid)
+		}
+	}
+}

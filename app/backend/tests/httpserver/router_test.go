@@ -278,3 +278,46 @@ func TestProductionAcceptsPlainHTTPOnlyOnLoopback(t *testing.T) {
 		}
 	}
 }
+
+func TestBoundDomainClosesAccessByIP(t *testing.T) {
+	service, err := auth.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	// What config.Load derives from VPN_ACCESS_DOMAIN=console.example.com.
+	authHandler := &auth.Handler{Service: service, PublicOrigin: "https://console.example.com", AccessHost: "console.example.com", Logger: logger}
+	router := httpserver.NewRouter(logger, nil, httpserver.Handlers{Auth: authHandler})
+	call := func(method, host, origin string) *httptest.ResponseRecorder {
+		var body io.Reader
+		if method == "POST" {
+			body = strings.NewReader("{}")
+		}
+		request := httptest.NewRequest(method, "https://"+host+"/api/auth/"+map[string]string{"GET": "session", "POST": "logout"}[method], body)
+		if origin != "" {
+			request.Header.Set("Origin", origin)
+			request.Header.Set("X-Requested-With", "Veilpost")
+			request.Header.Set("Content-Type", "application/json")
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		return response
+	}
+	if response := call("GET", "console.example.com", ""); response.Code != 200 {
+		t.Fatalf("the domain is served: %d", response.Code)
+	}
+	for _, host := range []string{"192.0.2.10", "192.0.2.10:443", "127.0.0.1:23456", "console.example.com:443", "other.example.com"} {
+		if response := call("GET", host, ""); response.Code != 421 {
+			t.Fatalf("%s must be refused: %d", host, response.Code)
+		}
+	}
+	if response := call("POST", "console.example.com", "https://console.example.com"); response.Code != 204 {
+		t.Fatalf("a write from the domain: %d", response.Code)
+	}
+	for _, origin := range []string{"https://192.0.2.10", "http://console.example.com", "https://other.example.com", "http://127.0.0.1:23456"} {
+		if response := call("POST", "console.example.com", origin); response.Code != 403 {
+			t.Fatalf("a write from %s must be refused: %d", origin, response.Code)
+		}
+	}
+}

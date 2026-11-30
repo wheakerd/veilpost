@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/wheakerd/veilpost/app/backend/internal/access"
 	"github.com/wheakerd/veilpost/app/backend/internal/apps"
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
 	"github.com/wheakerd/veilpost/app/backend/internal/certs"
@@ -35,6 +36,8 @@ func main() {
 		if command, exists := adminCommands[os.Args[1]]; exists {
 			if err := command(os.Args[2:]); errors.Is(err, errInterrupted) {
 				os.Exit(130)
+			} else if errors.Is(err, access.ErrNotCovered) {
+				os.Exit(1)
 			} else if err != nil {
 				slog.Error(os.Args[1]+" failed", "error", err)
 				os.Exit(1)
@@ -81,13 +84,28 @@ func run(listenFile string) error {
 	defer stop()
 
 	go pruneExpired(ctx, authentication, logger)
+	// Certificate issuance and renewal run in their own scheduler; Stop
+	// cancels running jobs before the database closes.
+	certService := certs.New(authentication, logger)
+	certService.SetBoundDomain(cfg.AccessDomain)
 	if cfg.ProxyAdmin != "" {
 		// The production stack's Caddy proxy is configured only by this
-		// process, through its admin API on the internal network.
-		manager, err := proxy.New(proxy.Options{AdminURL: cfg.ProxyAdmin, Site: proxy.Site{IP: cfg.AccessIP}, Logger: logger})
+		// process, through its admin API on the internal network. With a
+		// bound domain it serves the certificate that currently covers it.
+		manager, err := proxy.New(proxy.Options{
+			AdminURL: cfg.ProxyAdmin, Site: proxy.Site{IP: cfg.AccessIP, Domain: cfg.AccessDomain}, Logger: logger,
+			Certificate: func(ctx context.Context) (*proxy.Certificate, error) {
+				served, err := certService.ServedCertificate(ctx, cfg.AccessDomain)
+				if err != nil || served == nil {
+					return nil, err
+				}
+				return &proxy.Certificate{Chain: served.Chain, Key: served.Key, NotAfter: served.NotAfter}, nil
+			},
+		})
 		if err != nil {
 			return fmt.Errorf("configure the proxy: %w", err)
 		}
+		certService.OnChange(manager.Trigger)
 		go manager.Run(ctx)
 	}
 	authHandler := &auth.Handler{Service: authentication, Development: cfg.Development, PublicOrigin: cfg.PublicOrigin, AccessHost: cfg.AccessHost, Logger: logger}
@@ -96,9 +114,6 @@ func run(listenFile string) error {
 	if err != nil {
 		return fmt.Errorf("load app catalog: %w", err)
 	}
-	// Certificate issuance and renewal run in their own scheduler; Stop
-	// cancels running jobs before the database closes.
-	certService := certs.New(authentication, logger)
 	certService.Start(ctx)
 	defer certService.Stop(cfg.ShutdownTimeout)
 	server := httpserver.New(cfg.HTTPAddr, httpserver.NewRouter(logger, cfg.TrustedProxies, httpserver.Handlers{
@@ -186,6 +201,22 @@ var adminCommands = map[string]func([]string) error{
 		})
 	},
 	"setup-token": setupToken,
+	// access check-domain DOMAIN: whether a valid certificate covers DOMAIN,
+	// run by `veilpost bind-domain` before it binds the domain.
+	"access": func(args []string) error {
+		return access.Run(context.Background(), func() (*certs.Service, func(), error) {
+			cfg, err := config.Load()
+			if err != nil {
+				return nil, nil, err
+			}
+			service, err := auth.Open(cfg.DataDir)
+			if err != nil {
+				return nil, nil, err
+			}
+			discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+			return certs.New(service, discard), func() { service.Close() }, nil
+		}, os.Stdout, args)
+	},
 	"admin-reset-password": func(args []string) error {
 		username, password, err := adminInput("admin-reset-password", args, true)
 		if err != nil {

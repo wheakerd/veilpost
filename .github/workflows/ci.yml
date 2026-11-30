@@ -90,13 +90,18 @@ jobs:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
+            # Builds the test-only certificate seeder of the domain test.
+            - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+              with:
+                  go-version-file: app/backend/.go-version
+                  cache-dependency-path: app/backend/go.sum
             - name: Build the production images
               run: |
                   docker build --file docker/backend/Dockerfile --build-context gomodcache=docker/backend/cache --tag "$VPN_BACKEND_IMAGE" .
                   docker build --file docker/proxy/Dockerfile --tag "$VPN_PROXY_IMAGE" .
             - name: Install the production stack with the installer
               run: sh deploy/install.sh --dir "$RUNNER_TEMP/veilpost" --ip 127.0.0.1 --port random
-            - name: Verify setup, proxy routing and reconfiguration
+            - name: Verify setup, proxy routing, reconfiguration and domain binding
               run: python3 scripts/production-smoke.py "$RUNNER_TEMP/veilpost"
             - name: Production stack diagnostics
               if: failure()

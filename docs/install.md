@@ -37,33 +37,54 @@ Running an installer again on an existing installation keeps its settings and da
 
 The console answers only at the configured address, and only to requests for it:
 
-| Console IP       | Address                 | Certificate                      |
-| ---------------- | ----------------------- | -------------------------------- |
-| Loopback address | `http://127.0.0.1:PORT` | None                             |
-| Any other IP     | `https://IP:PORT`       | Internal CA of this installation |
+| Console IP           | Address                 | Certificate                               |
+| -------------------- | ----------------------- | ----------------------------------------- |
+| Loopback address     | `http://127.0.0.1:PORT` | None                                      |
+| Any other IP         | `https://IP:PORT`       | Internal CA of this installation          |
+| Any IP, domain bound | `https://DOMAIN`        | Certificate issued under **Certificates** |
 
 For a loopback address, reach the console from another computer through an SSH tunnel on the same local port, because the console accepts only its own address: `ssh -L PORT:127.0.0.1:PORT host`, then open `http://127.0.0.1:PORT`.
 
 On any other IP address, the proxy creates a private certificate authority in its data volume and issues the certificate for the IP itself. Browsers warn once, because they do not know this authority. Compare the warning with `veilpost ca-fingerprint`, which prints the SHA-256 fingerprint of the root certificate, before you continue. A new installation creates a new authority.
 
-Change the address with `veilpost set-ip IP` or `veilpost set-port PORT` (`random` picks a free port). Both rewrite `.env` and recreate the containers. The installer and `set-ip` accept IPv4 addresses that belong to this host.
+Change the address with `veilpost set-ip IP` or `veilpost set-port PORT` (`random` picks a free port). Both rewrite `.env` and recreate the containers. The installer and `set-ip` accept IPv4 addresses that belong to this host. `set-port` applies to IP access only; with a bound domain it refuses. `set-ip` keeps a bound domain and warns when the domain's DNS record does not point to the new IP.
+
+## Domain binding
+
+Once a domain is bound, the console answers only at `https://DOMAIN` on port 443 of the console IP, with a certificate from the console's certificate module, and access by IP is closed.
+
+1. Sign in through the IP address, add credentials under **DNS providers**, and issue a certificate for the domain (or a wildcard that covers it) under **Certificates**.
+2. Point the domain's DNS record to the console IP, or to an address that forwards port 443 to it.
+3. On the host, run `veilpost bind-domain console.example.com`. It asks the backend whether a valid certificate covers the domain (`veilpost-api access check-domain`), warns when the domain does not resolve to the console IP, saves the domain in `.env`, and recreates the stack. Port 443 must be free on the host.
+
+While a domain is bound:
+
+- The proxy publishes only port 443 on the console IP; there is no port 80 listener and no redirect from HTTP. Responses carry `Strict-Transport-Security: max-age=31536000` for the domain only, without `includeSubDomains` or `preload`.
+- Connections by IP, or for any other name, fail during the TLS handshake; requests with another `Host` get `421`. The backend checks `Host` and `Origin` against the domain as well.
+- The backend loads the certificate into the proxy through the internal network at startup, after each renewal, and whenever the proxy lost its configuration, for example after a restart. The private key is never written to the proxy's volumes.
+- When several certificates cover the domain, the one that expires last is served. The certificate in use cannot be deleted while no other valid certificate covers the domain.
+- If no valid certificate covers the domain any more (deleted, expired, or renewal failing until expiry), the backend logs an error and the proxy refuses every TLS connection; IP access stays closed. A newly issued certificate is picked up without a restart.
+
+`veilpost unbind-domain` removes the domain and serves the console again at the IP and port it used before binding (a free port if that one is taken). It runs entirely on the host, so it is the recovery path when the domain, its DNS, or its certificate fails.
 
 ## Manager command
 
-| Command                                    | Purpose                                                             |
-| ------------------------------------------ | ------------------------------------------------------------------- |
-| `veilpost status`                          | Containers, the console address, and whether it answers             |
-| `veilpost logs [-f] [backend\|proxy]`      | Recent logs                                                         |
-| `veilpost start` / `stop` / `restart`      | Start, stop, or restart the stack                                   |
-| `veilpost setup-token`                     | Print setup links until the first administrator exists              |
-| `veilpost admin-create [USERNAME]`         | Create an administrator in the terminal                             |
-| `veilpost admin-reset-password USERNAME`   | Replace a forgotten password and revoke the account's sessions      |
-| `veilpost admin-reset-two-factor USERNAME` | Remove lost two-step verification and revoke the account's sessions |
-| `veilpost set-ip IP`                       | Serve the console on another IP address of this host                |
-| `veilpost set-port PORT\|random`           | Serve the console on another port                                   |
-| `veilpost ca-fingerprint`                  | Fingerprint of the internal CA (non-loopback IP only)               |
-| `veilpost upgrade VERSION`                 | Install the deployment files and images of another release          |
-| `veilpost version`                         | The installed release                                               |
+| Command                                    | Purpose                                                                                 |
+| ------------------------------------------ | --------------------------------------------------------------------------------------- |
+| `veilpost status`                          | Containers, the console address, and whether it answers                                 |
+| `veilpost logs [-f] [backend\|proxy]`      | Recent logs                                                                             |
+| `veilpost start` / `stop` / `restart`      | Start, stop, or restart the stack                                                       |
+| `veilpost setup-token`                     | Print setup links until the first administrator exists                                  |
+| `veilpost admin-create [USERNAME]`         | Create an administrator in the terminal                                                 |
+| `veilpost admin-reset-password USERNAME`   | Replace a forgotten password and revoke the account's sessions                          |
+| `veilpost admin-reset-two-factor USERNAME` | Remove lost two-step verification and revoke the account's sessions                     |
+| `veilpost set-ip IP`                       | Serve the console on another IP address of this host                                    |
+| `veilpost set-port PORT\|random`           | Serve the console on another port (IP access only)                                      |
+| `veilpost bind-domain DOMAIN`              | Serve the console only at `https://DOMAIN` on port 443                                  |
+| `veilpost unbind-domain`                   | Remove the domain and restore access by IP                                              |
+| `veilpost ca-fingerprint`                  | Fingerprint of the internal CA (non-loopback IP only; not used while a domain is bound) |
+| `veilpost upgrade VERSION`                 | Install the deployment files and images of another release                              |
+| `veilpost version`                         | The installed release                                                                   |
 
 The administrator commands read the password from the terminal without echo, or as one line of standard input; it never appears in arguments or environment variables. Usernames are 3–64 ASCII letters, digits, dots, underscores, or hyphens; passwords are at least 12 characters. The backend operations run as `veilpost-api` commands inside the backend container.
 
@@ -71,14 +92,15 @@ The administrator commands read the password from the terminal without echo, or 
 
 ## Files and data
 
-| Path or volume        | Content                                                                                    |
-| --------------------- | ------------------------------------------------------------------------------------------ |
-| `/opt/veilpost/.env`  | `COMPOSE_PROJECT_NAME`, `VPN_ACCESS_IP`, `VPN_ACCESS_PORT`; mode `0600`                    |
-| `compose.yaml`        | The stack, with both images pinned by digest                                               |
-| `veilpost`            | The manager script                                                                         |
-| `proxy-ca.crt`        | Public copy of the internal CA's root certificate, used by `veilpost` to check the console |
-| `backend-data` volume | SQLite database and `master.key`                                                           |
-| `proxy-data` volume   | The internal CA and the proxy's certificates                                               |
+| Path or volume        | Content                                                                                                                                   |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `/opt/veilpost/.env`  | `COMPOSE_PROJECT_NAME`, `VPN_ACCESS_IP`, `VPN_ACCESS_PORT`; mode `0600`                                                                   |
+|                       | With a bound domain also `VPN_ACCESS_DOMAIN`, `VPN_ACCESS_PORT=443`, and `VPN_ACCESS_IP_PORT` (the IP port that `unbind-domain` restores) |
+| `compose.yaml`        | The stack, with both images pinned by digest                                                                                              |
+| `veilpost`            | The manager script                                                                                                                        |
+| `proxy-ca.crt`        | Public copy of the internal CA's root certificate, used by `veilpost` to check the console                                                |
+| `backend-data` volume | SQLite database and `master.key`                                                                                                          |
+| `proxy-data` volume   | The internal CA and the proxy's certificates                                                                                              |
 
 Back up the `backend-data` volume with the stack stopped (`veilpost stop`); the database and `master.key` belong together. Never run `docker compose down -v` on the installation: it deletes both volumes.
 
