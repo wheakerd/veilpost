@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -18,7 +20,7 @@ import (
 
 // migrations[i] upgrades the schema from version i to i+1. Append new steps;
 // never edit a released one.
-var migrations = []string{schemaV1}
+var migrations = []string{schemaV1, schemaV2}
 
 // schemaV1 is the whole schema of the first release. Timestamps are
 // timestamptz in UTC; binary values are bytea; settings, Docker sources and
@@ -117,6 +119,62 @@ CREATE INDEX certificates_credential ON certificates(dns_credential_id);
 CREATE INDEX certificates_account ON certificates(acme_account_id);
 `
 
+// schemaV2 records the SHA-256 fingerprint of the master.key that opens
+// the sealed values, so a key and data that came apart (an interrupted
+// restore) are noticed at startup instead of being used together.
+const schemaV2 = `
+CREATE TABLE master_key (
+ id boolean PRIMARY KEY DEFAULT true CHECK(id),
+ sha256 text NOT NULL CHECK(sha256 ~ '^[0-9a-f]{64}$')
+);
+`
+
+// schemaVersionTable is created by migrate before the steps run, so the
+// version can be read before any step.
+const schemaVersionTable = `CREATE TABLE IF NOT EXISTS schema_version (
+ id boolean PRIMARY KEY DEFAULT true CHECK(id), version integer NOT NULL CHECK(version >= 0))`
+
+// Backup classification. Every table of the schema except schema_version
+// is either exported or excluded; a test compares the lists with the
+// catalog.
+//
+//   - backupHistory: for each schema version where the list changed, the
+//     tables a backup of that version exports, in foreign-key order (a
+//     table follows every table it references). A restore imports only the
+//     tables listed for the backup's own version.
+//   - permanentExclusions: the ephemeral tables no backup ever carries:
+//     sessions, pending two-step setups, setup tokens, and rate-limit
+//     buckets, so a backup holds no session hashes or client addresses.
+//     Every manifest must list them as excluded.
+//   - excludedTables: every name a manifest may list as excluded. It only
+//     grows, so older backups keep restoring: master_key is excluded
+//     because a restore writes the fingerprint of the restored key itself.
+var (
+	backupTables = []string{
+		"users", "recovery_codes",
+		"nodes", "node_enrollments", "agent_nonces", "node_docker",
+		"installed_apps",
+		"dns_credentials", "acme_accounts", "certificates",
+	}
+	backupHistory = []struct {
+		from   int
+		tables []string
+	}{{1, backupTables}}
+	permanentExclusions = []string{"sessions", "setups", "setup_tokens", "attempts"}
+	excludedTables      = append(slices.Clone(permanentExclusions), "master_key")
+)
+
+// exportedAt returns the tables a backup of schema version exports.
+func exportedAt(version int) []string {
+	var tables []string
+	for _, entry := range backupHistory {
+		if entry.from <= version {
+			tables = entry.tables
+		}
+	}
+	return tables
+}
+
 // migrationLock is the advisory lock key that serializes schema changes
 // between processes, such as the server and admin-create.
 const migrationLock = 0x7665696c706f7374 // "veilpost"
@@ -135,11 +193,36 @@ type Session struct {
 }
 
 type Service struct {
-	db            *sql.DB
-	key           []byte
+	db  *sql.DB
+	dir string
+	// keyMu guards key: a restore replaces it while it holds the lock
+	// around COMMIT, so no request pairs restored data with the old key.
+	keyMu sync.RWMutex
+	key   []byte
+	// unsettled marks a restore whose COMMIT outcome could not be read
+	// back; sealed operations and readiness fail until a restart.
+	unsettled     bool
 	now           func() time.Time
 	dummyHash     string
 	passwordSlots chan struct{}
+	// backupSlots admits one scrypt operation (creating or reading a
+	// backup) at a time; each needs 256 MiB.
+	backupSlots chan struct{}
+
+	hooksMu      sync.Mutex
+	sealedChecks map[string]SealedCheck
+	restoreHooks map[string]func(context.Context)
+}
+
+// masterKey returns the current master.key. Callers use it for local
+// encryption only and never hold it across database work.
+func (s *Service) masterKey() []byte {
+	s.keyMu.RLock()
+	defer s.keyMu.RUnlock()
+	if s.unsettled {
+		return nil
+	}
+	return s.key
 }
 
 // Open migrates the database to the schema of this build and reads
@@ -182,10 +265,14 @@ func open(ctx context.Context, directory string, db *sql.DB) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := migrate(ctx, db); err != nil {
+	if key, err = migrate(ctx, db, absolute, key); err != nil {
 		return nil, err
 	}
-	return &Service{db: db, key: key, now: time.Now, dummyHash: hashPassword(randomToken(32)), passwordSlots: make(chan struct{}, 4)}, nil
+	return &Service{
+		db: db, dir: absolute, key: key, now: time.Now, dummyHash: hashPassword(randomToken(32)),
+		passwordSlots: make(chan struct{}, 4), backupSlots: make(chan struct{}, 1),
+		sealedChecks: map[string]SealedCheck{}, restoreHooks: map[string]func(context.Context){},
+	}, nil
 }
 
 // readKey reads master.key, or creates it for a database without schema in a
@@ -254,22 +341,23 @@ func schemaVersion(ctx context.Context, db queryer) (int, error) {
 	return version, err
 }
 
-// migrate applies the missing steps. A session-level advisory lock on a
-// dedicated connection serializes processes that start at the same time;
-// the steps then run in one retried serializable transaction.
-func migrate(ctx context.Context, db *sql.DB) error {
+// migrate applies the missing steps and then checks master.key against the
+// recorded fingerprint (checkKey), returning the key to use. A
+// session-level advisory lock on a dedicated connection serializes
+// processes that start at the same time, and restores; the steps run in
+// one retried serializable transaction.
+func migrate(ctx context.Context, db *sql.DB, directory string, key []byte) ([]byte, error) {
 	connection, err := db.Conn(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer connection.Close()
 	if _, err = connection.ExecContext(ctx, "SELECT pg_advisory_lock($1)", int64(migrationLock)); err != nil {
-		return err
+		return nil, err
 	}
 	defer connection.ExecContext(context.Background(), "SELECT pg_advisory_unlock($1)", int64(migrationLock))
 	_, err = database.Transact(ctx, db, func(tx *sql.Tx) (struct{}, error) {
-		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_version (
- id boolean PRIMARY KEY DEFAULT true CHECK(id), version integer NOT NULL CHECK(version >= 0))`); err != nil {
+		if _, err := tx.ExecContext(ctx, schemaVersionTable); err != nil {
 			return struct{}{}, err
 		}
 		version, err := schemaVersion(ctx, tx)
@@ -291,13 +379,22 @@ func migrate(ctx context.Context, db *sql.DB) error {
  ON CONFLICT(id) DO UPDATE SET version=excluded.version`, len(migrations))
 		return struct{}{}, err
 	})
-	return err
+	if err != nil {
+		return nil, err
+	}
+	return checkKey(ctx, db, directory, key)
 }
 
 func (s *Service) Close() error { return s.db.Close() }
 
 // Ready reports whether the database answers within two seconds.
 func (s *Service) Ready(ctx context.Context) error {
+	s.keyMu.RLock()
+	unsettled := s.unsettled
+	s.keyMu.RUnlock()
+	if unsettled {
+		return errKeyUnsettled
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	return s.db.PingContext(ctx)

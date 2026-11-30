@@ -5,7 +5,8 @@
 # POSTGRES_PASSWORD_FILE) and runs a temporary server on the local socket.
 #
 # It creates the role the backend connects as, with the password from
-# /run/secrets/database-password, and the role's database. The access rules
+# /run/secrets/database-password, and the role's database, and lets the
+# role set the two logging parameters a restore lowers. The access rules
 # are not written here: the server always loads them from the read-only
 # file named by its `hba_file` setting, at every start, so an interrupted
 # initialization never leaves wider rules behind.
@@ -32,6 +33,9 @@ CREATE ROLE veilpost LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOB
 CREATE DATABASE veilpost OWNER veilpost;
 REVOKE ALL ON DATABASE veilpost FROM PUBLIC;
 GRANT CONNECT, TEMPORARY ON DATABASE veilpost TO veilpost;
+-- A restore lowers these for its own transaction, so an error that quotes
+-- a rejected row of a backup never reaches the server log.
+GRANT SET ON PARAMETER log_min_messages, log_min_error_statement TO veilpost;
 SQL
 }
 

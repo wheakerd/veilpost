@@ -41,6 +41,31 @@ const auth = {
         creating: '正在创建…',
         submit: '创建并登录',
         back: '返回登录',
+        restoreInstead: '改为从备份恢复',
+        createInstead: '改为创建新的管理员',
+        restoreStep: '从备份恢复',
+        restoreTitle: '从备份恢复控制台',
+        restoreDescription:
+            '载入另一个 Veilpost 控制台创建的备份。其中的账号、设置和密钥会写入这个尚无数据的新控制台，之后请使用备份中的账号登录。',
+        fileLabel: '备份文件',
+        chooseFile: '选择文件',
+        fileHelp: '在“账号安全”页面的“备份”中下载的 .age 文件，最大 64 MiB',
+        noFile: '尚未选择文件',
+        passphraseLabel: '备份口令',
+        fileRequired: '请选择备份文件。',
+        passphraseRequired: '请输入备份口令。',
+        restoring: '正在恢复，请保持此页面打开…',
+        restoreSubmit: '恢复备份',
+        restoredTitle: '备份已恢复',
+        // {date} is rendered in bold.
+        restored:
+            '已恢复 {date} 创建的备份。请使用该备份中的账号和验证器登录。',
+        // {command} is rendered as code.
+        restoredUnconfirmed:
+            '控制台现在已有账号，恢复很可能已经完成。请使用备份中的账号登录。',
+        restoredNote:
+            '本次安装的访问地址保持不变；如需绑定域名，请重新执行 {command}。',
+        signIn: '前往登录',
     },
     verify: {
         step: '动态验证码',

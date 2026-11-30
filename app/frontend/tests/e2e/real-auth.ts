@@ -44,11 +44,17 @@ export const test = base.extend<{ account: Account }>({
     },
 })
 
-// A first-run setup token from the setup console (port 4174), issued by the
-// real command as an operator would run it.
-export function issueSetupToken() {
+// A first-run setup token from the setup console (port 4174) or the restore
+// console (port 4175), issued by the real command as an operator would run it.
+export function issueSetupToken(
+    instance: 'setup' | 'restore' = 'setup',
+    port = instance === 'setup' ? 4174 : 4175,
+) {
     const info = JSON.parse(
-        readFileSync(resolve(root, '.runtime/e2e/setup/session.json'), 'utf8'),
+        readFileSync(
+            resolve(root, `.runtime/e2e/${instance}/session.json`),
+            'utf8',
+        ),
     )
     const output = execFileSync(
         resolve(root, 'app/backend/bin/veilpost-api'),
@@ -60,7 +66,7 @@ export function issueSetupToken() {
                 VPN_ENV: 'development',
                 VPN_DATA_DIR: info.dataDir,
                 VPN_ACCESS_IP: '127.0.0.1',
-                VPN_ACCESS_PORT: '4174',
+                VPN_ACCESS_PORT: String(port),
             },
             stdio: ['ignore', 'pipe', 'pipe'],
         },

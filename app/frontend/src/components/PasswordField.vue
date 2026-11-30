@@ -9,7 +9,8 @@ defineProps<{
     label?: string
     disabled?: boolean
     placeholder?: string
-    autocomplete?: 'current-password' | 'new-password'
+    // 'off' for a secret that is not an account password (a backup passphrase).
+    autocomplete?: 'current-password' | 'new-password' | 'off'
     // A hint under the field, such as the password rules.
     help?: string
 }>()

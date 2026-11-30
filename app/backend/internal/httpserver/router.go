@@ -45,6 +45,7 @@ func NewRouter(logger *slog.Logger, trustedProxies []string, handlers Handlers) 
 	if handlers.Auth != nil {
 		handler := handlers.Auth
 		handler.Register(router.Group("/api/auth"))
+		handler.RegisterBackups(router.Group("/api/backups"))
 		router.GET("/api/ready", func(c *gin.Context) {
 			if handler.Service.Ready(c.Request.Context()) != nil {
 				c.JSON(503, gin.H{"status": "unavailable"})

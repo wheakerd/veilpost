@@ -53,4 +53,10 @@ export default {
     CERTIFICATE_NOT_ISSUED: '憑證尚未簽發，暫時無法下載。',
     CERTIFICATE_IN_USE:
         '主控台的綁定網域正在使用此憑證，且沒有其他有效憑證涵蓋該網域。請先簽發替代憑證，或在主機上解除綁定網域。',
+    TWO_FACTOR_REQUIRED: '建立備份前，請先啟用兩步驟驗證。',
+    WEAK_PASSPHRASE: '備份通關密語至少需要 12 個字元，且不超過 256 位元組。',
+    BACKUP_TOO_LARGE: '備份超過 64 MiB，超出主控台可以還原的上限。',
+    BACKUP_PASSPHRASE_INVALID: '備份通關密語不正確，無法開啟這個備份。',
+    BACKUP_INVALID: '這個檔案不是 Veilpost 備份，或已損壞、遭到修改。',
+    BACKUP_TOO_NEW: '這個備份由較新版本的 Veilpost 建立，請先升級本主控台。',
 } satisfies ErrorMessages

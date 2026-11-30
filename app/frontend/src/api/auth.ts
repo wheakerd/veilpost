@@ -111,6 +111,26 @@ function parseSession(data: unknown): AuthSession {
     return invalidResponse()
 }
 
+/**
+ * The error for a failed API response, with the shared rules: 429 is always
+ * TOO_MANY_ATTEMPTS, a 401 without a code is SESSION_EXPIRED, and 5xx or a
+ * 404 without a known resource code mean the service is unavailable.
+ */
+export function responseError(status: number, data: unknown) {
+    const code =
+        isRecord(data) && typeof data.code === 'string' ? data.code : ''
+    if (status === 429) return new AuthApiError('TOO_MANY_ATTEMPTS')
+    if (status === 401 && !code) return new AuthApiError('SESSION_EXPIRED')
+    // A 404 without a known resource code means the API itself is missing.
+    if (status >= 500 || (status === 404 && !resourceNotFound.has(code)))
+        return new AuthApiError('SERVICE_UNAVAILABLE')
+    const field =
+        isRecord(data) && typeof data.field === 'string'
+            ? data.field
+            : undefined
+    return new AuthApiError(code || 'REQUEST_FAILED', field)
+}
+
 // Session/challenge cookies are owned by the server. Never store credentials here.
 async function performRequest(url: string, body?: Record<string, unknown>) {
     let response: Response
@@ -140,26 +160,7 @@ async function performRequest(url: string, body?: Record<string, unknown>) {
         ? await response.json().catch(() => null)
         : null
 
-    if (!response.ok) {
-        const code =
-            isRecord(data) && typeof data.code === 'string' ? data.code : ''
-        if (response.status === 429) throw new AuthApiError('TOO_MANY_ATTEMPTS')
-        if (response.status === 401 && !code) {
-            throw new AuthApiError('SESSION_EXPIRED')
-        }
-        // A 404 without a known resource code means the API itself is missing.
-        if (
-            response.status >= 500 ||
-            (response.status === 404 && !resourceNotFound.has(code))
-        ) {
-            throw new AuthApiError('SERVICE_UNAVAILABLE')
-        }
-        const field =
-            isRecord(data) && typeof data.field === 'string'
-                ? data.field
-                : undefined
-        throw new AuthApiError(code || 'REQUEST_FAILED', field)
-    }
+    if (!response.ok) throw responseError(response.status, data)
     if (response.status === 204) return null
     if (data === null) return invalidResponse()
     return data

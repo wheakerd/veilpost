@@ -53,6 +53,12 @@ const errors = {
     CERTIFICATE_NOT_ISSUED: '证书尚未签发，暂时无法下载。',
     CERTIFICATE_IN_USE:
         '控制台的绑定域名正在使用此证书，且没有其他有效证书覆盖该域名。请先签发替代证书，或在主机上解绑域名。',
+    TWO_FACTOR_REQUIRED: '创建备份前，请先启用两步验证。',
+    WEAK_PASSPHRASE: '备份口令至少需要 12 个字符，且不超过 256 字节。',
+    BACKUP_TOO_LARGE: '备份超过 64 MiB，超出控制台可以恢复的上限。',
+    BACKUP_PASSPHRASE_INVALID: '备份口令不正确，无法打开这个备份。',
+    BACKUP_INVALID: '这个文件不是 Veilpost 备份，或已损坏、被修改。',
+    BACKUP_TOO_NEW: '这个备份由更新版本的 Veilpost 创建，请先升级本控制台。',
 }
 
 export type ErrorMessages = typeof errors

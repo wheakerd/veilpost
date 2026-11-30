@@ -82,6 +82,28 @@ export default {
         mismatch: '兩次輸入的新密碼不一致。',
         changed: '密碼已變更，其他裝置上的登入已登出。',
     },
+    backup: {
+        title: '備份',
+        description:
+            '下載主控台資料及其加密金鑰的加密副本，可在新安裝的主控台上還原。',
+        create: '建立備份',
+        needsTwoFactor: '建立備份需要先啟用兩步驟驗證。',
+        enableTwoFactor: '前往設定兩步驟驗證',
+        warning:
+            '備份包含本主控台的所有帳號與金鑰。持有檔案與通關密語的人可以讀取它們；遺失通關密語則無法還原。',
+        notIncluded:
+            '不包含存取位址、綁定的網域、本機的資料庫密碼與代理的內部 CA。',
+        passphrase: '備份通關密語',
+        passphraseConfirm: '再次輸入備份通關密語',
+        passphraseHint:
+            '12 個字元至 256 位元組。請與備份檔案分開保存，通關密語無法找回。',
+        missing: '請輸入目前密碼、驗證器動態碼，並兩次輸入備份通關密語。',
+        mismatch: '兩次輸入的備份通關密語不一致。',
+        submit: '建立並下載',
+        creating: '正在建立備份…',
+        downloaded:
+            '已下載備份 {name}。請將檔案與通關密語分別保存在安全的位置。',
+    },
     sessions: {
         noOthers: '沒有其他工作階段可登出',
         title: '登入工作階段',

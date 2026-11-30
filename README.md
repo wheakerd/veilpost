@@ -66,6 +66,10 @@ On a production installation, a certificate also lets you serve the console at i
 
 In **Account security**, enable TOTP two-step verification and save your recovery codes. In **Preferences**, choose a theme, vision mode, or interface language. Veilpost follows your browser's language by default and supports 简体中文, English, 繁體中文, and Русский.
 
+### Back up and restore the console
+
+With two-step verification on, **Account security** › **Backups** downloads one encrypted file with the console's data and `master.key`; it needs your password, an authenticator code, and a passphrase for that backup. To restore it, install a new console and choose **Restore from a backup instead** on its setup page; the accounts from the backup then sign in with their old passwords and authenticators. A backup never overwrites a console that is in use. [Backups](docs/install.md#backups)
+
 ## Run and maintain the development stack
 
 | Task                                      | Command            |

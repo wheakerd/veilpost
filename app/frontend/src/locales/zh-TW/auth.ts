@@ -40,6 +40,29 @@ export default {
         creating: '正在建立…',
         submit: '建立並登入',
         back: '返回登入',
+        restoreInstead: '改為從備份還原',
+        createInstead: '改為建立新的管理員',
+        restoreStep: '從備份還原',
+        restoreTitle: '從備份還原主控台',
+        restoreDescription:
+            '載入另一個 Veilpost 主控台建立的備份。其中的帳號、設定與金鑰會寫入這個尚無資料的新主控台，之後請使用備份中的帳號登入。',
+        fileLabel: '備份檔案',
+        chooseFile: '選擇檔案',
+        fileHelp: '在「帳號安全」頁面的「備份」中下載的 .age 檔案，最大 64 MiB',
+        noFile: '尚未選擇檔案',
+        passphraseLabel: '備份通關密語',
+        fileRequired: '請選擇備份檔案。',
+        passphraseRequired: '請輸入備份通關密語。',
+        restoring: '正在還原，請保持此頁面開啟…',
+        restoreSubmit: '還原備份',
+        restoredTitle: '備份已還原',
+        restored:
+            '已還原 {date} 建立的備份。請使用該備份中的帳號與驗證器登入。',
+        restoredUnconfirmed:
+            '主控台現在已有帳號，還原很可能已經完成。請使用備份中的帳號登入。',
+        restoredNote:
+            '本次安裝的存取位址維持不變；如需綁定網域，請重新執行 {command}。',
+        signIn: '前往登入',
     },
     verify: {
         step: '動態驗證碼',

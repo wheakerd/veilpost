@@ -42,6 +42,30 @@ export default {
         creating: 'Creating…',
         submit: 'Create and sign in',
         back: 'Back to sign-in',
+        restoreInstead: 'Restore from a backup instead',
+        createInstead: 'Create a new administrator instead',
+        restoreStep: 'Restore from a backup',
+        restoreTitle: 'Restore the console from a backup',
+        restoreDescription:
+            'Load a backup made by another Veilpost console. Its accounts, settings, and secrets go into this new, empty console; then sign in with an account from the backup.',
+        fileLabel: 'Backup file',
+        chooseFile: 'Choose file',
+        fileHelp:
+            'The .age file downloaded from Backups on the Account security page, up to 64 MiB',
+        noFile: 'No file chosen',
+        passphraseLabel: 'Backup passphrase',
+        fileRequired: 'Choose a backup file.',
+        passphraseRequired: 'Enter the backup passphrase.',
+        restoring: 'Restoring, keep this page open…',
+        restoreSubmit: 'Restore backup',
+        restoredTitle: 'Backup restored',
+        restored:
+            'The backup from {date} is restored. Sign in with an account and authenticator from that backup.',
+        restoredUnconfirmed:
+            'The console has accounts now, so the restore most likely finished. Sign in with an account from the backup.',
+        restoredNote:
+            'This installation keeps its access address; to bind a domain, run {command} again.',
+        signIn: 'Go to sign-in',
     },
     verify: {
         step: 'One-time code',

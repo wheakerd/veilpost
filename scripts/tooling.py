@@ -289,7 +289,10 @@ def test_database():
         # The tests connect as a role that may create databases and nothing
         # more, like the production role, which owns its database.
         sql = ("\\set ON_ERROR_STOP on\n\\set password `head -n 1 /run/secrets/database-password`\n"
-               f"CREATE ROLE {TEST_DATABASE_USER} LOGIN CREATEDB NOSUPERUSER NOCREATEROLE NOREPLICATION PASSWORD :'password';\n")
+               f"CREATE ROLE {TEST_DATABASE_USER} LOGIN CREATEDB NOSUPERUSER NOCREATEROLE NOREPLICATION PASSWORD :'password';\n"
+               # As deploy/database-init.sh grants the backend role: a restore
+               # keeps rejected rows out of the server log.
+               f"GRANT SET ON PARAMETER log_min_messages, log_min_error_statement TO {TEST_DATABASE_USER};\n")
         subprocess.run(['docker', 'exec', '-i', container, 'psql', '-q', '--no-psqlrc', '-U', 'postgres', '-d', 'postgres'],
                        input=sql, text=True, check=True, capture_output=True, timeout=60)
         port = _docker('port', container, '5432/tcp', timeout=30).stdout.split()[0].rsplit(':', 1)[1]

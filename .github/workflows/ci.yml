@@ -115,3 +115,12 @@ jobs:
             - name: Remove only the disposable production stack and its test data
               if: always()
               run: docker compose -p veilpost-ci-prod down --volumes --remove-orphans
+            # After the production stack is gone: both installations use the
+            # default internal subnets. The script removes its own project.
+            - name: Verify a web backup restored into a new installation
+              env:
+                  VPN_COMPOSE_PROJECT: veilpost-ci-backup
+              run: python3 scripts/backup-smoke.py "$RUNNER_TEMP/veilpost-backup"
+            - name: Remove only the disposable backup stacks and their test data
+              if: always()
+              run: docker compose -p veilpost-ci-backup down --volumes --remove-orphans

@@ -75,4 +75,15 @@ export default {
         'The certificate has not been issued yet, so it can’t be downloaded.',
     CERTIFICATE_IN_USE:
         'The console’s bound domain uses this certificate, and no other valid certificate covers it. Issue a replacement, or unbind the domain on the host first.',
+    TWO_FACTOR_REQUIRED:
+        'Turn on two-step verification before creating a backup.',
+    WEAK_PASSPHRASE:
+        'The backup passphrase needs at least 12 characters and at most 256 bytes.',
+    BACKUP_TOO_LARGE:
+        'The backup is larger than 64 MiB, the most the console can restore.',
+    BACKUP_PASSPHRASE_INVALID: 'This passphrase doesn’t open the backup.',
+    BACKUP_INVALID:
+        'This file isn’t a Veilpost backup, or it was damaged or changed.',
+    BACKUP_TOO_NEW:
+        'This backup was made by a newer version of Veilpost. Upgrade this console first.',
 } satisfies ErrorMessages

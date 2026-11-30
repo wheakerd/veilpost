@@ -91,6 +91,29 @@ export default {
         mismatch: 'The new passwords don’t match.',
         changed: 'Password changed. Other devices have been signed out.',
     },
+    backup: {
+        title: 'Backups',
+        description:
+            'Download an encrypted copy of the console’s data and its encryption key, to restore on a new installation.',
+        create: 'Create backup',
+        needsTwoFactor: 'Creating a backup requires two-step verification.',
+        enableTwoFactor: 'Set up two-step verification first',
+        warning:
+            'A backup holds every account and secret of this console. Anyone with the file and its passphrase can read them; without the passphrase it can’t be restored.',
+        notIncluded:
+            'It doesn’t include the access address, the bound domain, this host’s database passwords, or the proxy’s internal CA.',
+        passphrase: 'Backup passphrase',
+        passphraseConfirm: 'Enter the passphrase again',
+        passphraseHint:
+            '12 characters to 256 bytes. Keep it apart from the file; it can’t be recovered.',
+        missing:
+            'Enter your current password, the authenticator code, and the passphrase twice.',
+        mismatch: 'The passphrases don’t match.',
+        submit: 'Create and download',
+        creating: 'Creating backup…',
+        downloaded:
+            'Downloaded {name}. Keep the file and its passphrase in separate safe places.',
+    },
     sessions: {
         noOthers: 'There are no other sessions to sign out',
         title: 'Sign-in sessions',

@@ -239,3 +239,103 @@ func Transact[T any](ctx context.Context, db *sql.DB, fn func(tx *sql.Tx) (T, er
 		return result, nil
 	})
 }
+
+// PgxOptions adjust TransactPgx.
+type PgxOptions struct {
+	// AdvisoryLock, when not zero, is a session-level advisory lock taken on
+	// the dedicated connection before BEGIN and released after the
+	// transaction. Taking it before BEGIN matters: a serializable snapshot
+	// starts at the first query, so a lock taken inside the transaction
+	// would leave it with a snapshot from before the wait.
+	AdvisoryLock int64
+	// LockTimeout bounds every lock wait, the advisory lock included.
+	LockTimeout time.Duration
+	// Before runs on the connection after the advisory lock and before
+	// BEGIN, for reads that must not start the transaction's snapshot.
+	Before func(ctx context.Context, conn *pgx.Conn) error
+	// Around, when not nil, wraps the COMMIT so a caller can hold its own
+	// lock over the moment the transaction becomes visible; it calls commit
+	// once, or rollback instead, and returns the outcome.
+	Around func(commit, rollback func() error) error
+}
+
+// TransactPgx runs fn like Transact, in a serializable transaction retried
+// on serialization failures and deadlocks, but on the pgx transaction of a
+// dedicated connection, for work that needs pgx itself (COPY FROM). fn,
+// Before and Around may run more than once, so they contain database and
+// local work only.
+func TransactPgx[T any](ctx context.Context, db *sql.DB, options PgxOptions, fn func(ctx context.Context, tx pgx.Tx) (T, error)) (T, error) {
+	return Retry(ctx, func() (T, error) {
+		var result T
+		connection, err := db.Conn(ctx)
+		if err != nil {
+			return result, err
+		}
+		defer connection.Close()
+		err = connection.Raw(func(driverConn any) error {
+			driver, ok := driverConn.(*stdlib.Conn)
+			if !ok {
+				return errors.New("database connection is not a pgx connection")
+			}
+			conn := driver.Conn()
+			if options.LockTimeout > 0 {
+				if _, err := conn.Exec(ctx, fmt.Sprintf("SET lock_timeout = %d", options.LockTimeout.Milliseconds())); err != nil {
+					return err
+				}
+				defer conn.Exec(context.Background(), "RESET lock_timeout")
+			}
+			if options.AdvisoryLock != 0 {
+				if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", options.AdvisoryLock); err != nil {
+					return err
+				}
+				defer conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", options.AdvisoryLock)
+			}
+			if options.Before != nil {
+				if err := options.Before(ctx, conn); err != nil {
+					return err
+				}
+			}
+			tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback(context.Background())
+			if result, err = fn(ctx, tx); err != nil {
+				return err
+			}
+			commit := func() error { return tx.Commit(ctx) }
+			if options.Around == nil {
+				return commit()
+			}
+			return options.Around(commit, func() error { return tx.Rollback(ctx) })
+		})
+		return result, err
+	})
+}
+
+// Snapshot runs fn in a SERIALIZABLE READ ONLY DEFERRABLE transaction on a
+// dedicated connection: it waits for a snapshot that no concurrent
+// transaction can invalidate, so it never fails with a serialization error
+// and needs no retry. fn may use pgx itself (COPY TO).
+func Snapshot(ctx context.Context, db *sql.DB, fn func(ctx context.Context, tx pgx.Tx) error) error {
+	connection, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer connection.Close()
+	return connection.Raw(func(driverConn any) error {
+		conn, ok := driverConn.(*stdlib.Conn)
+		if !ok {
+			return errors.New("database connection is not a pgx connection")
+		}
+		tx, err := conn.Conn().BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable, AccessMode: pgx.ReadOnly, DeferrableMode: pgx.Deferrable})
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(context.Background())
+		if err := fn(ctx, tx); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	})
+}

@@ -1,9 +1,10 @@
 """Run the real Go backend and frontend against disposable test data.
 
 The main instance (port 4173) builds the backend and serves every browser
-test. `--instance setup --port 4174` serves the first-run setup tests from a
-database without accounts; it waits for the main instance's build and keeps
-its own lock, data, and session file under .runtime/e2e/setup/.
+test. `--instance setup --port 4174` serves the first-run setup tests and
+`--instance restore --port 4175` the backup restore tests, each from a
+database without accounts; they wait for the main instance's build and keep
+their own lock, data, and session file under .runtime/e2e/<instance>/.
 
 Each instance creates its own PostgreSQL database on the test run's server
 (scripts/test-database.py, which `make test` provides) and drops it when it
@@ -26,7 +27,7 @@ import time
 from tooling import ROOT, FRONTEND, BACKEND, backend_make, check_frontend_tools, quote_identifier, test_database, test_database_psql
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--instance', default='main', choices=['main', 'setup'])
+parser.add_argument('--instance', default='main', choices=['main', 'setup', 'restore'])
 parser.add_argument('--port', type=int, default=4173)
 options = parser.parse_args()
 
@@ -39,7 +40,7 @@ signal.signal(signal.SIGINT, lambda *_: stop.set())
 
 
 def wait_for_main_build():
-    """The setup instance reuses the binary the main instance has just built."""
+    """The other instances reuse the binary the main instance has just built."""
     session = base / 'session.json'
     while not stop.wait(.2):
         try:

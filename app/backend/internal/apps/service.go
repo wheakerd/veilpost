@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"github.com/jackc/pgx/v5"
 	"time"
 
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
@@ -75,10 +76,44 @@ type Service struct {
 }
 
 func New(authentication *auth.Service, catalog *Catalog) *Service {
+	// A restore must prove that its key opens every sealed setting. The
+	// service keeps no installation state in memory, so it needs no reload
+	// after a restore.
+	authentication.RegisterSealedCheck("apps", checkSealed)
 	return &Service{
 		auth: authentication, db: authentication.Database(), catalog: catalog, now: time.Now,
 		deployed: func(context.Context, *sql.Tx, string) (bool, error) { return false, nil },
 	}
+}
+
+// checkSealed opens every sealed setting of every installed app.
+func checkSealed(ctx context.Context, tx pgx.Tx, unseal func(purpose string, sealed []byte) error) error {
+	rows, err := tx.Query(ctx, "SELECT app_id,settings FROM installed_apps")
+	if err != nil {
+		return err
+	}
+	type row struct {
+		id, settings string
+	}
+	installed, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
+		var value row
+		return value, r.Scan(&value.id, &value.settings)
+	})
+	if err != nil {
+		return err
+	}
+	for _, app := range installed {
+		settings, err := decodeStored(app.settings)
+		if err != nil {
+			return err
+		}
+		for key, sealed := range settings.Secrets {
+			if err := unseal(sealPurpose(app.id, key), sealed); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // timestamp renders a stored time for the API: UTC, RFC 3339, at most

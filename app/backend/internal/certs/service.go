@@ -10,13 +10,17 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/go-acme/lego/v4/challenge"
 	"github.com/go-acme/lego/v4/challenge/dns01"
+	"github.com/jackc/pgx/v5"
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
 )
 
@@ -70,7 +74,61 @@ func New(authentication *auth.Service, logger *slog.Logger) *Service {
 	}
 	s.newProvider = s.dnsProvider
 	s.verifyCredential = s.verify
+	authentication.RegisterSealedCheck("certs", checkSealed)
+	// The scheduler keeps only its queue of running jobs in memory, and a
+	// console is restored only while it holds no certificates. After a
+	// restore it checks at once, as at a start, and the proxy rebuilds its
+	// configuration from the restored certificates.
+	authentication.OnRestore("certs", func(ctx context.Context) {
+		if err := s.Check(ctx); err != nil {
+			s.logger.Error("certificate renewal check after a restore failed")
+		}
+		s.changed()
+	})
 	return s
+}
+
+// checkSealed checks restored records before the scheduler can see them:
+// directories, account URLs, contact emails, and domains must pass the
+// validation that issuance applies, and every sealed DNS provider
+// credential, ACME account key, EAB key, and certificate private key must
+// open with the restored key.
+func checkSealed(ctx context.Context, tx pgx.Tx, unseal func(purpose string, sealed []byte) error) error {
+	if err := checkRestored(ctx, tx); err != nil {
+		return err
+	}
+	queries := []struct {
+		query   string
+		purpose func(string) string
+	}{
+		{"SELECT id,secrets FROM dns_credentials", credentialPurpose},
+		{"SELECT id,private_key FROM acme_accounts", accountKeyPurpose},
+		{"SELECT id,eab FROM acme_accounts WHERE eab IS NOT NULL", accountEABPurpose},
+		{"SELECT id,private_key FROM certificates WHERE private_key IS NOT NULL", certificateKeyPurpose},
+	}
+	type row struct {
+		id     string
+		sealed []byte
+	}
+	for _, q := range queries {
+		rows, err := tx.Query(ctx, q.query)
+		if err != nil {
+			return err
+		}
+		sealed, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
+			var value row
+			return value, r.Scan(&value.id, &value.sealed)
+		})
+		if err != nil {
+			return err
+		}
+		for _, value := range sealed {
+			if err := unseal(q.purpose(value.id), value.sealed); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Start runs the renewal scheduler until ctx ends or Stop is called: it
@@ -239,4 +297,68 @@ func optionalTimestamp(value sql.NullTime) *string {
 // limit applies a per-session budget to operations that reach external services.
 func (s *Service) limit(ctx context.Context, kind, session string, maximum int, window time.Duration) error {
 	return s.auth.Limit(ctx, "certs-"+kind+":"+digest(session), maximum, window)
+}
+
+// errRestoredRecord rejects a restored record that issuance would refuse.
+var errRestoredRecord = errors.New("certs: a restored record fails validation")
+
+// storedDirectory reports whether a stored ACME directory or account URL is
+// one ResolveDirectory accepts and returns unchanged.
+func storedDirectory(value string) bool {
+	kind := directoryKind(value)
+	custom := ""
+	if kind == DirectoryCustom {
+		custom = value
+	}
+	resolved, err := ResolveDirectory(kind, custom)
+	return err == nil && resolved == value
+}
+
+func checkRestored(ctx context.Context, tx pgx.Tx) error {
+	rows, err := tx.Query(ctx, "SELECT directory_url,email,coalesce(account_url,'') FROM acme_accounts")
+	if err != nil {
+		return err
+	}
+	type account struct{ directory, email, url string }
+	accounts, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (account, error) {
+		var value account
+		return value, row.Scan(&value.directory, &value.email, &value.url)
+	})
+	if err != nil {
+		return err
+	}
+	for _, a := range accounts {
+		email, err := NormalizeEmail(a.email)
+		if !storedDirectory(a.directory) || err != nil || email != a.email {
+			return errRestoredRecord
+		}
+		if a.url != "" {
+			if resolved, err := ResolveDirectory(DirectoryCustom, a.url); err != nil || resolved != a.url {
+				return errRestoredRecord
+			}
+		}
+	}
+	rows, err = tx.Query(ctx, "SELECT ca_directory,domains FROM certificates")
+	if err != nil {
+		return err
+	}
+	type certificate struct{ directory, domains string }
+	certificates, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (certificate, error) {
+		var value certificate
+		return value, row.Scan(&value.directory, &value.domains)
+	})
+	if err != nil {
+		return err
+	}
+	for _, c := range certificates {
+		var domains []string
+		if !storedDirectory(c.directory) || json.Unmarshal([]byte(c.domains), &domains) != nil {
+			return errRestoredRecord
+		}
+		normalized, err := NormalizeDomains(domains)
+		if err != nil || !slices.Equal(normalized, domains) {
+			return errRestoredRecord
+		}
+	}
+	return nil
 }

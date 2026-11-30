@@ -62,11 +62,17 @@ func (h *Handler) Fail(c *gin.Context, err error) bool { return h.failed(c, err)
 // HTTPS in production) Origin, the custom X-Requested-With header and a JSON
 // body. It aborts with 403 and returns false when a rule fails.
 func (h *Handler) RequireWrite(c *gin.Context) bool {
+	return h.requireWrite(c, "application/json")
+}
+
+// requireWrite applies the write-request rules with another body type; only
+// the backup upload takes one (multipart/form-data).
+func (h *Handler) requireWrite(c *gin.Context, bodyType string) bool {
 	origin, err := url.Parse(c.GetHeader("Origin"))
 	contentType, _, _ := mime.ParseMediaType(c.GetHeader("Content-Type"))
 	if err != nil || origin.Host == "" || origin.Host != c.Request.Host || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" ||
 		(!h.Development && origin.Scheme != "https" && !loopbackHTTP(origin)) || (h.Development && origin.Scheme != "http" && origin.Scheme != "https") ||
-		(h.PublicOrigin != "" && c.GetHeader("Origin") != h.PublicOrigin) || c.GetHeader("X-Requested-With") != "Veilpost" || contentType != "application/json" {
+		(h.PublicOrigin != "" && c.GetHeader("Origin") != h.PublicOrigin) || c.GetHeader("X-Requested-With") != "Veilpost" || contentType != bodyType {
 		c.AbortWithStatusJSON(403, gin.H{"code": "REQUEST_FAILED"})
 		return false
 	}

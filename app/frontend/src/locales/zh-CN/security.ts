@@ -82,6 +82,28 @@ const security = {
         mismatch: '两次输入的新密码不一致。',
         changed: '密码已修改，其他设备上的登录已退出。',
     },
+    backup: {
+        title: '备份',
+        description:
+            '下载控制台数据及其加密密钥的加密副本，可在新安装的控制台上恢复。',
+        create: '创建备份',
+        needsTwoFactor: '创建备份需要先启用两步验证。',
+        enableTwoFactor: '前往设置两步验证',
+        warning:
+            '备份包含本控制台的所有账号和密钥。持有文件和口令的人可以读取它们；遗失口令则无法恢复。',
+        notIncluded:
+            '不包含访问地址、绑定的域名、本机的数据库密码和代理的内部 CA。',
+        passphrase: '备份口令',
+        passphraseConfirm: '再次输入备份口令',
+        passphraseHint:
+            '12 个字符至 256 字节。请与备份文件分开保存，口令无法找回。',
+        missing: '请输入当前密码、验证器动态码，并两次输入备份口令。',
+        mismatch: '两次输入的备份口令不一致。',
+        submit: '创建并下载',
+        creating: '正在创建备份…',
+        // {name} is the file name.
+        downloaded: '已下载备份 {name}。请将文件和口令分别保存在安全的位置。',
+    },
     sessions: {
         noOthers: '没有其他会话可退出',
         title: '登录会话',

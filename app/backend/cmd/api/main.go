@@ -20,6 +20,7 @@ import (
 	"github.com/wheakerd/veilpost/app/backend/internal/access"
 	"github.com/wheakerd/veilpost/app/backend/internal/apps"
 	"github.com/wheakerd/veilpost/app/backend/internal/auth"
+	"github.com/wheakerd/veilpost/app/backend/internal/backup"
 	"github.com/wheakerd/veilpost/app/backend/internal/certs"
 	"github.com/wheakerd/veilpost/app/backend/internal/config"
 	"github.com/wheakerd/veilpost/app/backend/internal/database"
@@ -112,7 +113,8 @@ func run(listenFile string) error {
 		certService.OnChange(manager.Trigger)
 		go manager.Run(ctx)
 	}
-	authHandler := &auth.Handler{Service: authentication, Development: cfg.Development, PublicOrigin: cfg.PublicOrigin, AccessHost: cfg.AccessHost, Logger: logger}
+	authHandler := &auth.Handler{Service: authentication, Development: cfg.Development, PublicOrigin: cfg.PublicOrigin, AccessHost: cfg.AccessHost, Logger: logger,
+		Build: backup.Application{Version: version, Commit: commit}}
 	nodeService := nodes.New(authentication)
 	catalog, err := apps.LoadCatalog()
 	if err != nil {

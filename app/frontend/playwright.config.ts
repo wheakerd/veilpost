@@ -15,8 +15,9 @@ export default defineConfig({
     projects: [
         {
             name: 'desktop',
-            // First-run setup needs a console without accounts (project setup).
-            testIgnore: 'setup.spec.ts',
+            // First-run setup and restoring a backup need consoles without
+            // accounts (projects setup and restore).
+            testIgnore: ['setup.spec.ts', 'restore.spec.ts'],
             use: {
                 ...devices['Desktop Chrome'],
                 // The interface follows the browser language; tests that do not set
@@ -27,7 +28,7 @@ export default defineConfig({
         },
         {
             name: 'mobile',
-            testIgnore: 'setup.spec.ts',
+            testIgnore: ['setup.spec.ts', 'restore.spec.ts'],
             use: {
                 ...devices['Desktop Chrome'],
                 locale: 'zh-CN',
@@ -44,6 +45,18 @@ export default defineConfig({
             use: {
                 ...devices['Desktop Chrome'],
                 baseURL: 'http://127.0.0.1:4174',
+                locale: 'zh-CN',
+                viewport: { width: 1440, height: 1000 },
+            },
+        },
+        {
+            // Another console without accounts, restored from a backup of the
+            // main console once, so its tests run in order too.
+            name: 'restore',
+            testMatch: 'restore.spec.ts',
+            use: {
+                ...devices['Desktop Chrome'],
+                baseURL: 'http://127.0.0.1:4175',
                 locale: 'zh-CN',
                 viewport: { width: 1440, height: 1000 },
             },
@@ -69,6 +82,15 @@ export default defineConfig({
             reuseExistingServer: false,
             // SIGTERM lets e2e-server.py drop its test database and remove a
             // database container it started; the default is SIGKILL.
+            gracefulShutdown: { signal: 'SIGTERM', timeout: 30_000 },
+        },
+        {
+            command:
+                'python3 ../../scripts/e2e-server.py --instance restore --port 4175',
+            url: 'http://127.0.0.1:4175',
+            env: { OPEN_BROWSER: 'false' },
+            timeout: 180_000,
+            reuseExistingServer: false,
             gracefulShutdown: { signal: 'SIGTERM', timeout: 30_000 },
         },
     ],

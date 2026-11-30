@@ -24,8 +24,8 @@ func sealData(purpose string) ([]byte, error) {
 	return []byte("vpn-console:seal:v1:" + purpose), nil
 }
 
-func (s *Service) gcm() (cipher.AEAD, error) {
-	block, err := aes.NewCipher(s.key)
+func gcmFor(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
 	}
@@ -38,7 +38,7 @@ func (s *Service) Seal(purpose string, value []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	gcm, err := s.gcm()
+	gcm, err := gcmFor(s.masterKey())
 	if err != nil {
 		return nil, err
 	}
@@ -48,11 +48,17 @@ func (s *Service) Seal(purpose string, value []byte) ([]byte, error) {
 
 // Unseal decrypts a value sealed for the same purpose.
 func (s *Service) Unseal(purpose string, sealed []byte) ([]byte, error) {
+	return unsealWith(s.masterKey(), purpose, sealed)
+}
+
+// unsealWith decrypts with a given key, such as a backup's before it
+// becomes the console's key.
+func unsealWith(key []byte, purpose string, sealed []byte) ([]byte, error) {
 	data, err := sealData(purpose)
 	if err != nil {
 		return nil, err
 	}
-	gcm, err := s.gcm()
+	gcm, err := gcmFor(key)
 	if err != nil {
 		return nil, err
 	}

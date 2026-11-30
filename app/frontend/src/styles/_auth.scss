@@ -153,7 +153,7 @@ main.auth-main {
     --el-input-height: 3.25rem;
     --el-input-bg-color: var(--app-raised);
 }
-.auth-card .form-field label {
+.auth-card .form-field :is(label, .field-label) {
     font-size: var(--app-font-size-body);
     font-weight: var(--app-font-weight-semibold);
 }
@@ -447,7 +447,8 @@ main.auth-main {
 .form-field {
     display: grid;
     gap: var(--app-space-6);
-    label {
+    label,
+    .field-label {
         font-size: var(--app-font-size-small);
         font-weight: var(--app-font-weight-medium);
     }
@@ -815,6 +816,40 @@ main.auth-main {
 }
 .security-feedback {
     margin-top: var(--app-space-20);
+}
+// Backups hold every secret of the console: the warning is the one place on
+// the security page that wears the hazard strip.
+.backup-warning {
+    display: grid;
+    gap: var(--app-space-8);
+    font-size: var(--app-font-size-caption);
+    color: var(--app-muted);
+    .hazard-strip {
+        width: 3rem;
+        border-radius: var(--app-radius-control);
+    }
+    p:first-of-type {
+        color: var(--app-text);
+    }
+}
+.backup-requirement {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--app-space-4) var(--app-space-8);
+    margin-top: var(--app-space-12);
+}
+// A chosen backup file: its name and size beside the picker.
+.backup-file {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--app-space-4) var(--app-space-12);
+    .backup-file-name {
+        overflow-wrap: anywhere;
+        font-family: var(--app-mono-font);
+        font-size: var(--app-font-size-caption);
+    }
 }
 
 @media (max-width: 47.5rem) {

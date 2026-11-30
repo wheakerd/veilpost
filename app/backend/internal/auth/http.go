@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/wheakerd/veilpost/app/backend/internal/backup"
 )
 
 const CookieName = "vpn_session"
@@ -22,6 +23,8 @@ type Handler struct {
 	// (RequireHost); see config.Config.
 	AccessHost string
 	Logger     *slog.Logger
+	// Build names this build in the manifest of the backups it creates.
+	Build backup.Application
 }
 
 func (h *Handler) Register(group *gin.RouterGroup) {
@@ -45,6 +48,7 @@ func (h *Handler) Register(group *gin.RouterGroup) {
 		"/two-factor/setup", "/two-factor/enable", "/two-factor/disable", "/two-factor/recovery-codes"} {
 		group.POST(path, h.write)
 	}
+	group.POST("/setup/restore", h.restore)
 }
 
 func (h *Handler) token(c *gin.Context) string { token, _ := c.Cookie(CookieName); return token }

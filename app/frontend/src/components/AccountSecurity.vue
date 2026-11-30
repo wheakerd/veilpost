@@ -13,6 +13,7 @@ import Lock from '~icons/lucide/lock'
 import PasswordField from '@/components/PasswordField.vue'
 import PasswordPanel from '@/components/PasswordPanel.vue'
 import SessionsPanel from '@/components/SessionsPanel.vue'
+import BackupPanel from '@/components/BackupPanel.vue'
 import {
     authApi,
     AuthApiError,
@@ -34,6 +35,7 @@ const { section = 'all' } = defineProps<{
 const id = useId()
 const fieldId = (name: string) => `${id}-${name}`
 const passwordPanel = useTemplateRef<{ busy: boolean }>('passwordPanel')
+const backupPanel = useTemplateRef<{ busy: boolean }>('backupPanel')
 const { t } = useI18n()
 const auth = useAuthStore()
 const { reduceMotion, transition } = useInterfaceMotion()
@@ -95,11 +97,19 @@ function begin(next: 'password' | 'disable' | 'regenerate') {
     phase.value = next
 }
 
+// The backup panel asks for two-step verification first; this starts it.
+async function enableFromBackup() {
+    begin('password')
+    await nextTick()
+    document.getElementById(fieldId('setup-password'))?.focus()
+}
+
 function warnBeforeUnload(event: BeforeUnloadEvent) {
     if (recoveryCodes.value.length) event.preventDefault()
 }
 async function confirmLeave() {
-    if (busy.value || passwordPanel.value?.busy) return false
+    if (busy.value || passwordPanel.value?.busy || backupPanel.value?.busy)
+        return false
     if (!recoveryCodes.value.length) return true
     try {
         await ElMessageBox.confirm(
@@ -653,6 +663,11 @@ function finish() {
             v-if="section !== 'sessions'"
             ref="passwordPanel"
             @changed="loadStatus"
+        />
+        <BackupPanel
+            v-if="section !== 'sessions'"
+            ref="backupPanel"
+            @enable-two-factor="enableFromBackup"
         />
         <SessionsPanel
             v-if="section !== 'security'"

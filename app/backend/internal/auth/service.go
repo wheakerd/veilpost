@@ -157,7 +157,7 @@ func (s *Service) Verify(ctx context.Context, token, method, code string) (Resul
 				return Result{}, failure("INVALID_RECOVERY_CODE", 400)
 			}
 		case "totp":
-			secret, err := decrypt(s.key, record.secret)
+			secret, err := decrypt(s.masterKey(), record.secret)
 			if err != nil {
 				return Result{}, err
 			}
@@ -217,7 +217,7 @@ func (s *Service) BeginSetup(ctx context.Context, token, password string) (Setup
 	if err := png.Encode(&pngData, framed); err != nil {
 		return Setup{}, err
 	}
-	encrypted, err := encrypt(s.key, key.Secret())
+	encrypted, err := encrypt(s.masterKey(), key.Secret())
 	if err != nil {
 		return Setup{}, err
 	}
@@ -274,7 +274,7 @@ func (s *Service) Enable(ctx context.Context, token, id, code string) (Result, [
 		if err != nil {
 			return enabled{}, err
 		}
-		secret, err := decrypt(s.key, encrypted)
+		secret, err := decrypt(s.masterKey(), encrypted)
 		if err != nil {
 			return enabled{}, err
 		}
@@ -308,7 +308,7 @@ func (s *Service) Disable(ctx context.Context, token, password, code string) (Re
 		if !record.TwoFactorEnabled {
 			return Result{}, failure("REQUEST_FAILED", 409)
 		}
-		secret, err := decrypt(s.key, record.secret)
+		secret, err := decrypt(s.masterKey(), record.secret)
 		if err != nil {
 			return Result{}, err
 		}
@@ -422,7 +422,7 @@ func (s *Service) RegenerateRecoveryCodes(ctx context.Context, token, password, 
 		if !record.TwoFactorEnabled {
 			return nil, failure("REQUEST_FAILED", 409)
 		}
-		secret, err := decrypt(s.key, record.secret)
+		secret, err := decrypt(s.masterKey(), record.secret)
 		if err != nil {
 			return nil, err
 		}

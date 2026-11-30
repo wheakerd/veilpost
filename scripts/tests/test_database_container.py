@@ -105,6 +105,10 @@ class DatabaseContainerTests(unittest.TestCase):
         roles = docker('exec', self.name, 'psql', '-At', '--no-psqlrc', '-U', 'postgres', '-c',
                        "SELECT rolsuper,rolcreatedb,rolcreaterole,rolreplication,rolbypassrls FROM pg_roles WHERE rolname='veilpost'").stdout
         self.assertEqual(roles.strip(), 'f|f|f|f|f')
+        # It may set only the two logging parameters a restore lowers.
+        allowed = self.psql('veilpost', 'veilpost', self.backend, "SELECT has_parameter_privilege('log_min_messages', 'SET'),"
+                            " has_parameter_privilege('log_min_error_statement', 'SET'), has_parameter_privilege('log_statement', 'SET')")
+        self.assertEqual(allowed.stdout.strip(), 't|t|f', allowed.stderr)
         # The superuser is refused over TCP by the rules, with either password.
         for password in (self.superuser, self.backend):
             refused = self.psql('postgres', 'postgres', password)

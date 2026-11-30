@@ -6,6 +6,10 @@ import { issueSetupToken } from './real-auth'
 // no account until the third test creates one, so they run in order.
 test.describe.configure({ mode: 'serial' })
 
+// Traces record typed values, requests, and responses: this file handles
+// passwords, backup passphrases, or backup files, so it keeps none.
+test.use({ trace: 'off' })
+
 const password = `Setup-${randomUUID()}`
 const invalidToken =
     '初始化令牌无效、已使用或已过期，请使用终端中最新打印的链接或令牌。'
