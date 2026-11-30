@@ -272,6 +272,10 @@ def test_database():
             '--publish', '127.0.0.1::5432', DATABASE_IMAGE,
             # Test data is disposable, so durability is traded for speed.
             '-c', 'fsync=off', '-c', 'synchronous_commit=off', '-c', 'full_page_writes=off', '-c', 'max_connections=500',
+            # An autovacuum worker connected to a test database makes the
+            # test role's DROP DATABASE ... WITH (FORCE) fail with 42501:
+            # since PostgreSQL 18 only pg_signal_autovacuum_worker may end it.
+            '-c', 'autovacuum=off',
         ], check=True, capture_output=True, text=True, timeout=300)
         container = started.stdout.strip()
         if not re.fullmatch(r'[0-9a-f]{64}', container):
